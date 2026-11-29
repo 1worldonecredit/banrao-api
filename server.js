@@ -14093,6 +14093,155 @@ app.patch('/api/admin/premium-numbers/:id', async (req, res) => {
     }
 });
 
+// =========================================================================
+// [WALLET-PREMIUM-NUMBERS] ฝั่งลูกค้า: ดูคลังเลขสวย + ซื้อเปลี่ยนเลขด้วยยอดเงินในกระเป๋า
+// =========================================================================
+
+// 1. ดึงรายการเลขสวยที่เปิดขาย (AVAILABLE เท่านั้น)
+app.get('/api/wallet/premium-numbers', async (req, res) => {
+    const tier = String(req.query.tier || 'ALL').trim();
+    const q = String(req.query.q || '').trim();
+    try {
+        const where = [`status = 'AVAILABLE'`];
+        const params = [];
+        if (tier && tier !== 'ALL') {
+            params.push(tier);
+            where.push(`tier = $${params.length}`);
+        }
+        if (q) {
+            params.push(`%${q}%`);
+            where.push(`public_code ILIKE $${params.length}`);
+        }
+        const result = await pgPool.query(
+            `SELECT id, public_code, tier, price
+             FROM premium_account_numbers
+             WHERE ${where.join(' AND ')}
+             ORDER BY price DESC, id DESC
+             LIMIT 100`,
+            params
+        );
+        return res.json({ success: true, numbers: result.rows });
+    } catch (err) {
+        console.error('[WALLET-PREMIUM] list error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 2. ซื้อเลขสวยและเปลี่ยน public_code ทันที (หักเงินในกระเป๋า + ยืนยัน PIN 6 หลัก)
+app.post('/api/wallet/premium-numbers/purchase', async (req, res) => {
+    const { account_id, wallet_id, number_id, pin } = req.body || {};
+
+    if (!account_id || !wallet_id || !number_id) {
+        return res.status(400).json({ success: false, message: 'ข้อมูลไม่ครบถ้วน' });
+    }
+    if (!/^\d{6}$/.test(String(pin || ''))) {
+        return res.status(400).json({ success: false, message: 'กรุณากรอกรหัส PIN การเงิน 6 หลัก' });
+    }
+
+    // ตรวจสอบรหัส PIN 6 หลัก (เรียกใช้ฟังก์ชันตรวจ PIN เดิมที่มีใน server.js)
+    try {
+        const pinCheck = await verifyUserSecurityPin(account_id, String(pin));
+        if (!pinCheck.valid) {
+            return res.status(400).json({ success: false, message: pinCheck.message || 'รหัส PIN ไม่ถูกต้อง' });
+        }
+    } catch (pinErr) {
+        return res.status(400).json({ success: false, message: pinErr.message || 'ตรวจสอบ PIN ไม่สำเร็จ' });
+    }
+
+    const client = await pgPool.connect();
+    try {
+        await client.query('BEGIN');
+
+        // 1) ล็อกแถวเลขสวยที่ต้องการซื้อ
+        const numRes = await client.query(
+            `SELECT * FROM premium_account_numbers WHERE id = $1 FOR UPDATE`,
+            [Number(number_id)]
+        );
+        if (numRes.rows.length === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ success: false, message: 'ไม่พบเลขสวยรายการนี้' });
+        }
+        const premiumItem = numRes.rows[0];
+        if (premiumItem.status !== 'AVAILABLE') {
+            await client.query('ROLLBACK');
+            return res.status(400).json({ success: false, message: 'เสียใจด้วย เลขนี้ถูกซื้อไปแล้วหรือปิดการขายแล้ว' });
+        }
+
+        // 2) ล็อกแถวกระเป๋าเงินของลูกค้า
+        const walletRes = await client.query(
+            `SELECT * FROM wallets WHERE id = $1 AND account_id = $2 FOR UPDATE`,
+            [wallet_id, account_id]
+        );
+        if (walletRes.rows.length === 0) {
+            await client.query('ROLLBACK');
+            return res.status(403).json({ success: false, message: 'ไม่พบกระเป๋าเงินหรือคุณไม่ใช่เจ้าของกระเป๋า' });
+        }
+        const wallet = walletRes.rows[0];
+        const price = Number(premiumItem.price) || 0;
+        const currentBalance = Number(wallet.balance) || 0;
+
+        if (currentBalance < price) {
+            await client.query('ROLLBACK');
+            return res.status(400).json({
+                success: false,
+                message: `ยอดเงินในกระเป๋าไม่เพียงพอ (ต้องการ ฿${price.toLocaleString('th-TH')} แต่มี ฿${currentBalance.toLocaleString('th-TH')})`
+            });
+        }
+
+        const oldCode = wallet.public_code;
+        const newCode = premiumItem.public_code;
+        const newBalance = currentBalance - price;
+
+        // 3) หักเงินและเปลี่ยน public_code เป็นเลขใหม่ (ไม่กระทบ wallet_id และประวัติเดิม)
+        await client.query(
+            `UPDATE wallets
+             SET balance = $1, public_code = $2, updated_at = NOW()
+             WHERE id = $3`,
+            [newBalance, newCode, wallet.id]
+        );
+
+        // 4) ปิดสถานะเลขสวยเป็น SOLD
+        await client.query(
+            `UPDATE premium_account_numbers
+             SET status = 'SOLD', sold_to_account_id = $1, sold_at = NOW(), updated_at = NOW()
+             WHERE id = $2`,
+            [account_id, premiumItem.id]
+        );
+
+        // 5) บันทึกประวัติรายการเงินออกใน wallet_transactions
+        const refNo = `PRM-${Date.now().toString().slice(-8)}`;
+        await client.query(
+            `INSERT INTO wallet_transactions
+                (wallet_id, type, amount, balance_after, title, note, ref_no, created_at)
+             VALUES ($1, 'OUT', $2, $3, $4, $5, $6, NOW())`,
+            [
+                wallet.id,
+                price,
+                newBalance,
+                `ซื้อเลขสวย ${newCode}`,
+                `เปลี่ยนรหัสบัญชีจาก ${oldCode} เป็น ${newCode}`,
+                refNo
+            ]
+        );
+
+        await client.query('COMMIT');
+        return res.json({
+            success: true,
+            old_code: oldCode,
+            new_code: newCode,
+            new_balance: newBalance,
+            message: `เปลี่ยนรหัสบัญชีเป็น ${newCode} เรียบร้อยแล้ว!`
+        });
+    } catch (err) {
+        await client.query('ROLLBACK');
+        console.error('[WALLET-PREMIUM] purchase error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    } finally {
+        client.release();
+    }
+});
+
+
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
 });
