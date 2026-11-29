@@ -14127,6 +14127,8 @@ app.get('/api/wallet/premium-numbers', async (req, res) => {
     }
 });
 
+
+
 // 2. ซื้อเลขสวยและเปลี่ยน public_code ทันที (หักเงินในกระเป๋า + ยืนยัน PIN 6 หลัก)
 app.post('/api/wallet/premium-numbers/purchase', async (req, res) => {
     const { account_id, wallet_id, number_id, pin } = req.body || {};
@@ -14138,14 +14140,33 @@ app.post('/api/wallet/premium-numbers/purchase', async (req, res) => {
         return res.status(400).json({ success: false, message: 'กรุณากรอกรหัส PIN การเงิน 6 หลัก' });
     }
 
-    // ตรวจสอบรหัส PIN 6 หลัก (เรียกใช้ฟังก์ชันตรวจ PIN เดิมที่มีใน server.js)
+    // ตรวจสอบรหัส PIN 6 หลักจากตาราง user_security_pins โดยตรง
     try {
-        const pinCheck = await verifyUserSecurityPin(account_id, String(pin));
-        if (!pinCheck.valid) {
-            return res.status(400).json({ success: false, message: pinCheck.message || 'รหัส PIN ไม่ถูกต้อง' });
+        const pinRes = await pgPool.query(
+            `SELECT pin_hash FROM user_security_pins WHERE account_id = $1 LIMIT 1`,
+            [account_id]
+        );
+        if (pinRes.rows.length === 0) {
+            return res.status(400).json({ success: false, message: 'คุณยังไม่ได้ตั้งรหัส PIN การเงิน 6 หลัก' });
+        }
+        const storedHash = String(pinRes.rows[0].pin_hash || '');
+        const inputPin = String(pin);
+        let isPinValid = false;
+
+        if (storedHash.startsWith('$2')) {
+            isPinValid = await bcrypt.compare(inputPin, storedHash);
+        } else if (storedHash.length === 64) {
+            const sha = crypto.createHash('sha256').update(inputPin).digest('hex');
+            isPinValid = sha === storedHash;
+        } else {
+            isPinValid = inputPin === storedHash;
+        }
+
+        if (!isPinValid) {
+            return res.status(400).json({ success: false, message: 'รหัส PIN การเงิน 6 หลักไม่ถูกต้อง' });
         }
     } catch (pinErr) {
-        return res.status(400).json({ success: false, message: pinErr.message || 'ตรวจสอบ PIN ไม่สำเร็จ' });
+        return res.status(500).json({ success: false, message: `ตรวจสอบ PIN ไม่สำเร็จ: ${pinErr.message}` });
     }
 
     const client = await pgPool.connect();
