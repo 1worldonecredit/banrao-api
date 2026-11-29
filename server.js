@@ -14322,13 +14322,11 @@ app.get('/api/shop-types', async (req, res) => {
         return res.status(500).json({ success: false, message: err.message });
     }
 });
-
-// 2. ดึงข้อมูลเจ้าของร้าน + รูป Profile + ที่อยู่เดิมในระบบ (แสดงแบบอ่านอย่างเดียว ห้ามแก้)
+// 1. ดึงข้อมูลเจ้าของร้าน + รูป Profile + ที่อยู่เต็ม (บ้านเลขที่ หมู่ บ้าน ตำบล อำเภอ จังหวัด)
 app.get('/api/shops/applicant-profile', async (req, res) => {
     const account_id = String(req.query.account_id || '').trim();
-    if (!account_id) {
-        return res.status(400).json({ success: false, message: 'กรุณาระบุ account_id' });
-    }
+    if (!account_id) return res.status(400).json({ success: false, message: 'กรุณาระบุ account_id' });
+
     try {
         const result = await pgPool.query(
             `SELECT
@@ -14341,6 +14339,12 @@ app.get('/api/shops/applicant-profile', async (req, res) => {
                 up.nickname,
                 up.house_no,
                 up.citizen_id,
+                v.village_no,
+                v.village_name,
+                st.tambon_name_th,
+                st.zip_code,
+                sa.amphure_name_th,
+                sp.province_name_th,
                 (
                     SELECT cpm.image_url
                     FROM citizen_profiles_media cpm
@@ -14350,6 +14354,10 @@ app.get('/api/shops/applicant-profile', async (req, res) => {
                 ) AS profile_image_url
              FROM user_accounts ua
              LEFT JOIN user_profiles up ON ua.profile_id = up.profile_id
+             LEFT JOIN villages v ON ua.village_id = v.village_id
+             LEFT JOIN sys_tambons st ON v.tambon_id = st.tambon_id
+             LEFT JOIN sys_amphures sa ON st.amphure_id = sa.amphure_id
+             LEFT JOIN sys_provinces sp ON sa.province_id = sp.province_id
              WHERE ua.account_id = $1
              LIMIT 1`,
             [account_id]
@@ -14357,7 +14365,25 @@ app.get('/api/shops/applicant-profile', async (req, res) => {
         if (result.rows.length === 0) {
             return res.status(404).json({ success: false, message: 'ไม่พบข้อมูลผู้ใช้' });
         }
-        return res.json({ success: true, profile: result.rows[0] });
+
+        const p = result.rows[0];
+        const parts = [
+            p.house_no ? `บ้านเลขที่ ${p.house_no}` : '',
+            p.village_no ? `หมู่ ${p.village_no}` : '',
+            p.village_name ? `บ้าน${p.village_name}` : '',
+            p.tambon_name_th ? `ต.${p.tambon_name_th}` : '',
+            p.amphure_name_th ? `อ.${p.amphure_name_th}` : '',
+            p.province_name_th ? `จ.${p.province_name_th}` : '',
+            p.zip_code || ''
+        ].filter(Boolean);
+
+        return res.json({
+            success: true,
+            profile: {
+                ...p,
+                full_address: parts.join(' ')
+            }
+        });
     } catch (err) {
         console.error('[SHOP] GET /api/shops/applicant-profile error:', err);
         return res.status(500).json({ success: false, message: err.message });
@@ -14396,26 +14422,15 @@ app.get('/api/shops/my', async (req, res) => {
     }
 });
 
-// 4. ยื่นคำขอเปิดร้านค้าใหม่ (1 User เปิดได้หลายร้าน, บังคับพิกัด GPS ณ ที่ตั้งร้าน, แยกตารางที่อยู่ใหม่)
+
+// 2. ยื่นคำขอเปิดร้านค้า (รองรับ มีที่นั่งกิน/บริการส่ง + รูปแกลเลอรีหลายรูปลง shop_galleries)
 app.post('/api/shops/apply', async (req, res) => {
     const {
-        owner_account_id,
-        wallet_id,
-        shop_type_id,
-        shop_name,
-        description,
-        logo_url,
-        cover_image_url,
-        operating_hours,
-        use_registered_address = true,
-        registered_address,
-        new_address,
-        lat,
-        lng,
-        phone,
-        tax_id,
-        branch_name,
-        vat_registered
+        owner_account_id, wallet_id, shop_type_id, shop_name, description,
+        logo_url, cover_image_url, operating_hours,
+        use_registered_address = true, registered_address, new_address,
+        lat, lng, phone, tax_id, branch_name, vat_registered,
+        has_dine_in = false, has_delivery = false, gallery_urls = []
     } = req.body || {};
 
     if (!owner_account_id || !shop_type_id || !String(shop_name || '').trim()) {
@@ -14450,39 +14465,45 @@ app.post('/api/shops/apply', async (req, res) => {
             `INSERT INTO shops (
                 owner_account_id, wallet_id, shop_type_id, shop_name, description,
                 logo_url, cover_image_url, operating_hours, address, use_registered_address,
-                lat, lng, phone, tax_id, branch_name, vat_registered, status
+                lat, lng, phone, tax_id, branch_name, vat_registered,
+                has_dine_in, has_delivery, status
              )
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'PENDING')
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,'PENDING')
              RETURNING *`,
             [
-                owner_account_id,
-                targetWalletId,
-                Number(shop_type_id),
-                String(shop_name).trim(),
+                owner_account_id, targetWalletId, Number(shop_type_id), String(shop_name).trim(),
                 description ? String(description).trim() : null,
-                logo_url || null,
-                cover_image_url || null,
+                logo_url || null, cover_image_url || null,
                 operating_hours ? JSON.stringify(operating_hours) : null,
-                finalAddress || null,
-                Boolean(use_registered_address),
-                Number(lat),
-                Number(lng),
+                finalAddress || null, Boolean(use_registered_address),
+                Number(lat), Number(lng),
                 phone ? String(phone).trim() : null,
                 tax_id ? String(tax_id).trim() : null,
                 branch_name ? String(branch_name).trim() : 'สำนักงานใหญ่',
-                Boolean(vat_registered)
+                Boolean(vat_registered), Boolean(has_dine_in), Boolean(has_delivery)
             ]
         );
 
         const newShop = insertRes.rows[0];
 
-        // ถ้าเพิ่มที่อยู่ใหม่ บันทึกลงตาราง shop_addresses แยกไว้ชัดเจน
         if (!use_registered_address) {
             await client.query(
                 `INSERT INTO shop_addresses (shop_id, address_line, lat, lng, is_primary)
                  VALUES ($1, $2, $3, $4, TRUE)`,
                 [newShop.shop_id, finalAddress, Number(lat), Number(lng)]
             );
+        }
+
+        if (Array.isArray(gallery_urls) && gallery_urls.length > 0) {
+            for (let i = 0; i < gallery_urls.length; i++) {
+                const url = String(gallery_urls[i] || '').trim();
+                if (url) {
+                    await client.query(
+                        `INSERT INTO shop_galleries (shop_id, image_url, sort_order) VALUES ($1, $2, $3)`,
+                        [newShop.shop_id, url, i]
+                    );
+                }
+            }
         }
 
         await client.query('COMMIT');
