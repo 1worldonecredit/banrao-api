@@ -13908,6 +13908,191 @@ app.get('/api/admin/legal/consents', async (req, res) => {
     }
 });
 
+
+
+
+// =========================================================================
+// [ADMIN-PREMIUM-NUMBERS] จัดการคลังเลขสวย 10 หลัก (รองรับเพิ่มทีละหลายเลข)
+// =========================================================================
+
+// 1. ดึงรายการเลขสวยในคลังทั้งหมด
+app.get('/api/admin/premium-numbers', async (req, res) => {
+    const tier = String(req.query.tier || 'ALL').trim();
+    const status = String(req.query.status || 'ALL').trim();
+    const q = String(req.query.q || '').trim();
+    try {
+        const where = [];
+        const params = [];
+        if (tier && tier !== 'ALL') {
+            params.push(tier);
+            where.push(`tier = $${params.length}`);
+        }
+        if (status && status !== 'ALL') {
+            params.push(status);
+            where.push(`status = $${params.length}`);
+        }
+        if (q) {
+            params.push(`%${q}%`);
+            where.push(`public_code ILIKE $${params.length}`);
+        }
+        const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+        const listRes = await pgPool.query(
+            `SELECT * FROM premium_account_numbers ${whereSql} ORDER BY created_at DESC LIMIT 300`,
+            params
+        );
+        return res.json({ success: true, numbers: listRes.rows });
+    } catch (err) {
+        console.error('[ADMIN-PREMIUM] list error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 2. เพิ่มเลขสวยแบบกำหนดเอง (รองรับ 1 เลข หรือหลายเลขพร้อมกัน ราคาเดียวกัน)
+app.post('/api/admin/premium-numbers', async (req, res) => {
+    const { digits, tier = 'NICE', price = 199 } = req.body || {};
+    const numPrice = Number(price);
+    if (!Number.isFinite(numPrice) || numPrice < 0) {
+        return res.status(400).json({ success: false, message: 'ราคาไม่ถูกต้อง' });
+    }
+
+    // แยกเลขด้วยขึ้นบรรทัดใหม่, ลูกน้ำ (,) หรือเว้นวรรค
+    const rawTokens = String(digits || '')
+        .split(/[\n,\s]+/)
+        .map((t) => t.replace(/\D/g, ''))
+        .filter(Boolean);
+
+    if (rawTokens.length === 0) {
+        return res.status(400).json({ success: false, message: 'กรุณากรอกตัวเลข 10 หลักอย่างน้อย 1 เลข' });
+    }
+
+    const validCodes = [];
+    const invalidTokens = [];
+    for (const token of rawTokens) {
+        if (token.length === 10) {
+            validCodes.push(`BR-${token}`);
+        } else {
+            invalidTokens.push(token);
+        }
+    }
+
+    if (validCodes.length === 0) {
+        return res.status(400).json({
+            success: false,
+            message: `ไม่พบเลขที่ครบ 10 หลัก (${invalidTokens.slice(0, 3).join(', ')})`
+        });
+    }
+
+    try {
+        let inserted = 0;
+        let duplicated = 0;
+        for (const code of [...new Set(validCodes)]) {
+            const ins = await pgPool.query(
+                `INSERT INTO premium_account_numbers (public_code, tier, price, status, created_at)
+                 VALUES ($1, $2, $3, 'AVAILABLE', NOW())
+                 ON CONFLICT (public_code) DO NOTHING`,
+                [code, tier, numPrice]
+            );
+            if (ins.rowCount > 0) inserted++;
+            else duplicated++;
+        }
+
+        const notes = [];
+        if (duplicated > 0) notes.push(`ซ้ำในคลัง ${duplicated} เลข`);
+        if (invalidTokens.length > 0) notes.push(`ไม่ครบ 10 หลัก ${invalidTokens.length} รายการ`);
+
+        return res.json({
+            success: true,
+            inserted,
+            message: `เพิ่มเลขสวยเข้าคลังสำเร็จ ${inserted} เลข (ราคา ฿${numPrice.toLocaleString('th-TH')})${notes.length ? ` • ข้าม: ${notes.join(', ')}` : ''}`
+        });
+    } catch (err) {
+        console.error('[ADMIN-PREMIUM] insert error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 3. สุ่มสร้างเลขสวยเข้าคลังเป็นชุด (Batch Generate ตามระดับ)
+app.post('/api/admin/premium-numbers/generate-batch', async (req, res) => {
+    const { tier = 'LUCKY', count = 20, price = 299 } = req.body || {};
+    const qty = Math.min(Math.max(Number(count) || 10, 1), 100);
+    const numPrice = Number(price) || 299;
+
+    const randDigit = () => Math.floor(Math.random() * 10);
+    const randNonZero = () => Math.floor(Math.random() * 9) + 1;
+    const makePattern = (t) => {
+        if (t === 'VIP') {
+            const d = randNonZero();
+            return `${randNonZero()}${randDigit()}${randDigit()}${randDigit()}${d}${d}${d}${d}${d}${d}`;
+        }
+        if (t === 'SUPER_NICE') {
+            const d = randNonZero();
+            return `${randNonZero()}${randDigit()}${randDigit()}${randDigit()}${randDigit()}${randDigit()}${d}${d}${d}${d}`;
+        }
+        if (t === 'NICE_TIER_2') {
+            const a = randNonZero();
+            const b = randNonZero();
+            return `${randNonZero()}${randDigit()}${randDigit()}${randDigit()}${randDigit()}${randDigit()}${a}${a}${b}${b}`;
+        }
+        if (t === 'LUCKY') {
+            const luckyEnds = ['789', '888', '999', '168', '456', '639', '289', '959'];
+            const end = luckyEnds[Math.floor(Math.random() * luckyEnds.length)];
+            let prefix = String(randNonZero());
+            for (let i = 0; i < 6; i++) prefix += String(randDigit());
+            return `${prefix}${end}`;
+        }
+        const d = randNonZero();
+        let prefix = String(randNonZero());
+        for (let i = 0; i < 6; i++) prefix += String(randDigit());
+        return `${prefix}${d}${d}${d}`;
+    };
+
+    try {
+        let inserted = 0;
+        for (let i = 0; i < qty; i++) {
+            const code = `BR-${makePattern(tier)}`;
+            const r = await pgPool.query(
+                `INSERT INTO premium_account_numbers (public_code, tier, price, status, created_at)
+                 VALUES ($1, $2, $3, 'AVAILABLE', NOW())
+                 ON CONFLICT (public_code) DO NOTHING`,
+                [code, tier, numPrice]
+            );
+            inserted += r.rowCount;
+        }
+        return res.json({
+            success: true,
+            inserted,
+            message: `สร้างเลขสวยระดับ ${tier} เข้าคลังสำเร็จ ${inserted} รายการ`
+        });
+    } catch (err) {
+        console.error('[ADMIN-PREMIUM] batch error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 4. แก้ไขราคา / ระดับ / เปิด-ปิดการขาย (Soft Status Toggle)
+app.patch('/api/admin/premium-numbers/:id', async (req, res) => {
+    const id = Number(req.params.id);
+    const { price, tier, status } = req.body || {};
+    if (!Number.isFinite(id)) return res.status(400).json({ success: false, message: 'ID ไม่ถูกต้อง' });
+    try {
+        const upd = await pgPool.query(
+            `UPDATE premium_account_numbers
+             SET price = COALESCE($1, price),
+                 tier = COALESCE($2, tier),
+                 status = COALESCE($3, status)
+             WHERE id = $4 AND status != 'SOLD'
+             RETURNING *`,
+            [price !== undefined ? Number(price) : null, tier || null, status || null, id]
+        );
+        if (upd.rows.length === 0) {
+            return res.status(400).json({ success: false, message: 'ไม่พบรายการ หรือเลขนี้ถูกขายไปแล้ว' });
+        }
+        return res.json({ success: true, item: upd.rows[0], message: 'อัปเดตข้อมูลเลขสวยเรียบร้อยแล้ว' });
+    } catch (err) {
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
 });
