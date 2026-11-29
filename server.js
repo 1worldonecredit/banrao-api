@@ -14127,8 +14127,6 @@ app.get('/api/wallet/premium-numbers', async (req, res) => {
     }
 });
 
-
-
 // 2. ซื้อเลขสวยและเปลี่ยน public_code ทันที (หักเงินในกระเป๋า + ยืนยัน PIN 6 หลัก)
 app.post('/api/wallet/premium-numbers/purchase', async (req, res) => {
     const { account_id, wallet_id, number_id, pin } = req.body || {};
@@ -14140,7 +14138,7 @@ app.post('/api/wallet/premium-numbers/purchase', async (req, res) => {
         return res.status(400).json({ success: false, message: 'กรุณากรอกรหัส PIN การเงิน 6 หลัก' });
     }
 
-   // ตรวจสอบรหัส PIN 6 หลักด้วยฟังก์ชันมาตรฐานของระบบ
+    // ตรวจสอบรหัส PIN 6 หลักด้วยฟังก์ชันมาตรฐานของระบบ
     try {
         const pinCheck = await verifyUserPin(pgPool, account_id, String(pin));
         if (!pinCheck.ok) {
@@ -14181,12 +14179,14 @@ app.post('/api/wallet/premium-numbers/purchase', async (req, res) => {
         const wallet = walletRes.rows[0];
         const price = Number(premiumItem.price) || 0;
         const currentBalance = Number(wallet.balance) || 0;
+        const lockedBalance = Number(wallet.locked_balance) || 0;
+        const availableBalance = currentBalance - lockedBalance;
 
-        if (currentBalance < price) {
+        if (availableBalance < price) {
             await client.query('ROLLBACK');
             return res.status(400).json({
                 success: false,
-                message: `ยอดเงินในกระเป๋าไม่เพียงพอ (ต้องการ ฿${price.toLocaleString('th-TH')} แต่มี ฿${currentBalance.toLocaleString('th-TH')})`
+                message: `ยอดเงินที่ใช้ได้ไม่เพียงพอ (ต้องการ ฿${price.toLocaleString('th-TH')} แต่ใช้ได้ ฿${availableBalance.toLocaleString('th-TH')})`
             });
         }
 
@@ -14195,12 +14195,13 @@ app.post('/api/wallet/premium-numbers/purchase', async (req, res) => {
         const newBalance = currentBalance - price;
 
         // 3) หักเงินและเปลี่ยน public_code เป็นเลขใหม่ (ไม่กระทบ wallet_id และประวัติเดิม)
-       await client.query(
+        await client.query(
             `UPDATE wallets
              SET balance = $1, public_code = $2, updated_at = NOW()
              WHERE wallet_id = $3`,
             [newBalance, newCode, wallet.wallet_id]
         );
+
         // 4) ปิดสถานะเลขสวยเป็น SOLD
         await client.query(
             `UPDATE premium_account_numbers
@@ -14209,19 +14210,32 @@ app.post('/api/wallet/premium-numbers/purchase', async (req, res) => {
             [account_id, premiumItem.id]
         );
 
-        // 5) บันทึกประวัติรายการเงินออกใน wallet_transactions
-        const refNo = `PRM-${Date.now().toString().slice(-8)}`;
+        // 5) บันทึกประวัติรายการเงินออกลง wallet_transactions ตามโครงสร้างคอลัมน์จริง
+        const txId = crypto.randomUUID();
+        const txRef = `PRM-${Date.now().toString().slice(-8)}`;
         await client.query(
-            `INSERT INTO wallet_transactions
-                (wallet_id, type, amount, balance_after, title, note, ref_no, created_at)
-             VALUES ($1, 'OUT', $2, $3, $4, $5, $6, NOW())`,
-          [
+            `INSERT INTO wallet_transactions (
+                tx_id, wallet_id, tx_type, direction, amount,
+                balance_before, balance_after, reference_type, reference_id,
+                description, created_by, created_at, tx_ref, account_id, note, status
+             )
+             VALUES (
+                $1, $2, 'PREMIUM_NUMBER', 'OUT', $3,
+                $4, $5, 'PREMIUM_NUMBER', $6,
+                $7, $8, NOW(), $9, $10, $11, 'COMPLETED'
+             )`,
+            [
+                txId,
                 wallet.wallet_id,
                 price,
+                currentBalance,
                 newBalance,
+                String(premiumItem.id),
                 `ซื้อเลขสวย ${newCode}`,
-                `เปลี่ยนรหัสบัญชีจาก ${oldCode} เป็น ${newCode}`,
-                refNo
+                account_id,
+                txRef,
+                String(account_id),
+                `เปลี่ยนรหัสบัญชีจาก ${oldCode} เป็น ${newCode}`
             ]
         );
 
@@ -14231,6 +14245,7 @@ app.post('/api/wallet/premium-numbers/purchase', async (req, res) => {
             old_code: oldCode,
             new_code: newCode,
             new_balance: newBalance,
+            tx_ref: txRef,
             message: `เปลี่ยนรหัสบัญชีเป็น ${newCode} เรียบร้อยแล้ว!`
         });
     } catch (err) {
@@ -14241,7 +14256,6 @@ app.post('/api/wallet/premium-numbers/purchase', async (req, res) => {
         client.release();
     }
 });
-
 
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
