@@ -2784,6 +2784,47 @@ app.post('/api/upload-image', upload.single('image'), async (req, res) => {
 
 
 // ==========================================
+// API: อัปโหลดรูปภาพขึ้น Cloudflare R2 (ใช้แทน Cloudflare Images)
+// ==========================================
+app.post('/api/upload-image', upload.single('image'), async (req, res) => {
+    try {
+        if (!req.file) {
+            return res.status(400).json({ success: false, message: 'ไม่มีไฟล์รูปภาพถูกส่งมา' });
+        }
+
+        const { S3Client, PutObjectCommand } = require('@aws-sdk/client-s3');
+        const pathMod = require('path');
+        const cryptoMod = require('crypto');
+
+        const s3 = new S3Client({
+            region: 'auto',
+            endpoint: `https://${process.env.CF_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+            credentials: {
+                accessKeyId: process.env.R2_ACCESS_KEY_ID,
+                secretAccessKey: process.env.R2_SECRET_ACCESS_KEY
+            }
+        });
+
+        const folder = String(req.body?.folder || 'uploads').replace(/[^a-zA-Z0-9/_-]/g, '');
+        const ext = pathMod.extname(req.file.originalname || '').toLowerCase() || '.jpg';
+        const fileName = `${folder}/${Date.now()}-${cryptoMod.randomBytes(6).toString('hex')}${ext}`;
+
+        await s3.send(new PutObjectCommand({
+            Bucket: process.env.R2_BUCKET_NAME,
+            Key: fileName,
+            Body: req.file.buffer,
+            ContentType: req.file.mimetype || 'image/jpeg'
+        }));
+
+        const publicBase = String(process.env.R2_PUBLIC_URL || '').replace(/\/+$/, '');
+        return res.json({ success: true, imageUrl: `${publicBase}/${fileName}` });
+    } catch (error) {
+        console.error('[R2] Upload Error:', error);
+        return res.status(500).json({ success: false, message: 'อัปโหลดรูปภาพขึ้น R2 ไม่สำเร็จ', error: error.message });
+    }
+});
+
+// ==========================================
 // API: ดึงข้อมูลสถานที่ของฉัน (My Places)
 // ==========================================
 app.get('/api/my-places/:accountId', async (req, res) => {
