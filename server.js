@@ -14584,6 +14584,172 @@ app.patch('/api/admin/shops/:shop_id/review', async (req, res) => {
     }
 });
 
+
+// ============================================================================
+// [SHOP-SMART] บันทึกคำค้นหา + ดึงโฆษณาเด้งแทรก + ดึงโปรไฟล์ความสนใจผู้ซื้อ
+// ============================================================================
+
+// 1. บันทึกทุกคำค้นหา (ใช้ดันสินค้าในวันนี้ และเก็บพฤติกรรมระยะยาว)
+app.post('/api/shop/track-search', async (req, res) => {
+    const { account_id, keyword, shop_type_id } = req.body || {};
+    if (!account_id || !String(keyword || '').trim()) {
+        return res.json({ success: true });
+    }
+    try {
+        await pgPool.query(
+            `INSERT INTO user_search_logs (account_id, keyword, shop_type_id, searched_date)
+             VALUES ($1, $2, $3, CURRENT_DATE)`,
+            [account_id, String(keyword).trim().slice(0, 150), shop_type_id ? Number(shop_type_id) : null]
+        );
+        return res.json({ success: true });
+    } catch (err) {
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 2. ดึงโฆษณาเด้งแทรก & ข่าวส่วนลด ที่แอดมินเปิดใช้งาน (กรองตามเพศ/อายุผู้ดูอัตโนมัติ)
+app.get('/api/shop/ads/active', async (req, res) => {
+    const account_id = String(req.query.account_id || '').trim();
+    try {
+        let userGender = 'ALL';
+        let userAge = null;
+
+        if (account_id) {
+            const uRes = await pgPool.query(
+                `SELECT up.gender, EXTRACT(YEAR FROM AGE(CURRENT_DATE, up.dob))::int AS age
+                 FROM user_accounts ua
+                 LEFT JOIN user_profiles up ON ua.profile_id = up.profile_id
+                 WHERE ua.account_id = $1 LIMIT 1`,
+                [account_id]
+            );
+            if (uRes.rows[0]) {
+                userGender = uRes.rows[0].gender || 'ALL';
+                userAge = uRes.rows[0].age;
+            }
+        }
+
+        const adsRes = await pgPool.query(
+            `SELECT * FROM shop_ads
+             WHERE is_active = TRUE
+               AND starts_at <= NOW()
+               AND (expires_at IS NULL OR expires_at > NOW())
+               AND (target_gender = 'ALL' OR target_gender = $1)
+               AND (target_min_age IS NULL OR $2::int IS NULL OR $2::int >= target_min_age)
+               AND (target_max_age IS NULL OR $2::int IS NULL OR $2::int <= target_max_age)
+             ORDER BY is_paid DESC, RANDOM()
+             LIMIT 10`,
+            [userGender, userAge]
+        );
+
+        return res.json({
+            success: true,
+            hero_banners: adsRes.rows.filter((a) => a.ad_type === 'HERO_BANNER'),
+            popup_ad: adsRes.rows.find((a) => a.ad_type === 'POPUP') || null,
+            inline_ads: adsRes.rows.filter((a) => a.ad_type === 'INLINE_CARD')
+        });
+    } catch (err) {
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 3. ดึงบริบทผู้ซื้อวันนี้ (คำค้นหาล่าสุด "เฉพาะวันนี้" + ข้อมูล เพศ/อายุ/อาชีพ)
+app.get('/api/shop/user-context', async (req, res) => {
+    const account_id = String(req.query.account_id || '').trim();
+    if (!account_id) return res.json({ success: true, today_keywords: [], profile: null });
+    try {
+        const [profRes, kwRes] = await Promise.all([
+            pgPool.query(
+                `SELECT ua.occupation_id, up.gender, EXTRACT(YEAR FROM AGE(CURRENT_DATE, up.dob))::int AS age
+                 FROM user_accounts ua
+                 LEFT JOIN user_profiles up ON ua.profile_id = up.profile_id
+                 WHERE ua.account_id = $1 LIMIT 1`,
+                [account_id]
+            ),
+            pgPool.query(
+                `SELECT DISTINCT keyword
+                 FROM user_search_logs
+                 WHERE account_id = $1 AND searched_date = CURRENT_DATE
+                 ORDER BY keyword
+                 LIMIT 5`,
+                [account_id]
+            )
+        ]);
+        return res.json({
+            success: true,
+            profile: profRes.rows[0] || null,
+            today_keywords: kwRes.rows.map((r) => r.keyword)
+        });
+    } catch (err) {
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+
+// 4. ดึงร้านค้าที่อนุมัติแล้ว ตามพิกัด GPS ปัจจุบันของผู้ใช้ (เปลี่ยนอัตโนมัติเมื่อย้ายพื้นที่)
+app.get('/api/shops/nearby', async (req, res) => {
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    const radiusKm = Number(req.query.radius_km || 5);
+    const shopTypeId = req.query.shop_type_id && req.query.shop_type_id !== 'ALL'
+        ? Number(req.query.shop_type_id)
+        : null;
+
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+        return res.status(400).json({ success: false, message: 'กรุณาระบุพิกัด lat และ lng ที่ถูกต้อง' });
+    }
+
+    try {
+        const params = [lat, lng, radiusKm];
+        let typeFilter = '';
+        if (shopTypeId) {
+            params.push(shopTypeId);
+            typeFilter = `AND s.shop_type_id = $4`;
+        }
+
+        const result = await pgPool.query(
+            `SELECT * FROM (
+                SELECT
+                    s.shop_id, s.shop_name, s.description, s.cover_image_url, s.logo_url,
+                    s.address, s.lat, s.lng, s.phone, s.operating_hours,
+                    s.is_paid_boost, s.shop_type_id,
+                    t.name_th AS shop_type_name,
+                    (
+                        6371 * acos(
+                            LEAST(1, GREATEST(-1,
+                                cos(radians($1)) * cos(radians(s.lat)) *
+                                cos(radians(s.lng) - radians($2)) +
+                                sin(radians($1)) * sin(radians(s.lat))
+                            ))
+                        )
+                    ) AS distance_km
+                FROM shops s
+                LEFT JOIN master_shop_types t ON s.shop_type_id = t.shop_type_id
+                WHERE s.status = 'APPROVED'
+                  AND s.lat IS NOT NULL
+                  AND s.lng IS NOT NULL
+                  ${typeFilter}
+            ) sub
+            WHERE sub.distance_km <= $3
+            ORDER BY sub.is_paid_boost DESC, sub.distance_km ASC
+            LIMIT 50`,
+            params
+        );
+
+        return res.json({
+            success: true,
+            radius_km: radiusKm,
+            items: result.rows.map((r) => ({
+                ...r,
+                distance_km: Number(Number(r.distance_km).toFixed(2))
+            }))
+        });
+    } catch (err) {
+        console.error('[SHOP] GET /api/shops/nearby error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
 });
