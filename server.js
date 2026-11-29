@@ -14241,7 +14241,7 @@ app.post('/api/wallet/premium-numbers/purchase', async (req, res) => {
                 `เปลี่ยนรหัสบัญชีจาก ${oldCode} เป็น ${newCode}`
             ]
         );
-        
+
         await client.query('COMMIT');
         return res.json({
             success: true,
@@ -14259,6 +14259,91 @@ app.post('/api/wallet/premium-numbers/purchase', async (req, res) => {
         client.release();
     }
 });
+
+
+
+// ============================================================================
+// [SHOP-PHASE-1] ระบบคำขอเปิดร้านค้า + ประเภทร้านกลาง + อนุมัติร้านฝั่งแอดมิน
+// ============================================================================
+
+// 1. ดึงรายการประเภทร้านค้ากลาง (ไม่ฝังโค้ด)
+app.get('/api/shop-types', async (req, res) => {
+    try {
+        const result = await pgPool.query(
+            `SELECT shop_type_id, code, name_th, name_en, icon, sort_order
+             FROM master_shop_types
+             WHERE is_active = TRUE
+             ORDER BY sort_order ASC, shop_type_id ASC`
+        );
+        return res.json({ success: true, items: result.rows });
+    } catch (err) {
+        console.error('[SHOP] GET /api/shop-types error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 2. เช็กสถานะร้านค้าทั้งหมดของ User (ใช้ตัดสินใจซ่อนปุ่มขอเปิดร้าน + เปิดเมนู Sidebar ร้านค้า)
+app.get('/api/shops/my', async (req, res) => {
+    const account_id = String(req.query.account_id || '').trim();
+    if (!account_id) {
+        return res.status(400).json({ success: false, message: 'กรุณาระบุ account_id' });
+    }
+    try {
+        const result = await pgPool.query(
+            `SELECT s.*, t.code AS shop_type_code, t.name_th AS shop_type_name
+             FROM shops s
+             LEFT JOIN master_shop_types t ON s.shop_type_id = t.shop_type_id
+             WHERE s.owner_account_id = $1
+             ORDER BY s.created_at DESC`,
+            [account_id]
+        );
+        const shops = result.rows;
+        const hasApprovedShop = shops.some((s) => s.status === 'APPROVED');
+        const hasPendingShop = shops.some((s) => s.status === 'PENDING');
+
+        return res.json({
+            success: true,
+            shops,
+            has_approved_shop: hasApprovedShop,
+            has_pending_shop: hasPendingShop,
+            total_shops: shops.length
+        });
+    } catch (err) {
+        console.error('[SHOP] GET /api/shops/my error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 3. ยื่นคำขอเปิดร้านค้าใหม่ (1 User เปิดได้มากกว่า 1 ร้าน)
+app.post('/api/shops/apply', async (req, res) => {
+    const {
+        owner_account_id,
+        wallet_id,
+        shop_type_id,
+        shop_name,
+        description,
+        logo_url,
+        address,
+        lat,
+        lng,
+        phone,
+        tax_id,
+        branch_name,
+        vat_registered
+    } = req.body || {};
+
+    if (!owner_account_id || !shop_type_id || !String(shop_name || '').trim()) {
+        return res.status(400).json({
+            success: false,
+            message: 'กรุณากรอกข้อมูลที่จำเป็นให้ครบ (ชื่อร้าน และประเภทร้านค้า)'
+        });
+    }
+
+    try {
+        // ผูกกระเป๋าเงินอัตโนมัติ (ถ้าหน้าบ้านไม่ได้ส่ง wallet_id มา ให้ดึงกระเป๋าหลักของ User)
+        let targetWalletId = wallet_id || null;
+        if (!targetWalletId) {
+            const wRes = await pgPool
 
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
