@@ -14217,12 +14217,14 @@ app.post('/api/wallet/premium-numbers/purchase', async (req, res) => {
             `INSERT INTO wallet_transactions (
                 tx_id, wallet_id, tx_type, direction, amount,
                 balance_before, balance_after, reference_type, reference_id,
-                description, created_by, created_at, tx_ref, account_id, note, status
+                description, created_by, created_at, tx_ref, account_id,
+                counterparty_name, note, status
              )
              VALUES (
                 $1, $2, 'PREMIUM_NUMBER', 'OUT', $3,
                 $4, $5, 'PREMIUM_NUMBER', $6,
-                $7, $8, NOW(), $9, $10, $11, 'COMPLETED'
+                $7, $8, NOW(), $9, $10,
+                $11, $12, 'COMPLETED'
              )`,
             [
                 txId,
@@ -14235,10 +14237,11 @@ app.post('/api/wallet/premium-numbers/purchase', async (req, res) => {
                 account_id,
                 txRef,
                 String(account_id),
+                'ระบบคลังเลขสวย Banrao',
                 `เปลี่ยนรหัสบัญชีจาก ${oldCode} เป็น ${newCode}`
             ]
         );
-
+        
         await client.query('COMMIT');
         return res.json({
             success: true,
