@@ -14263,7 +14263,7 @@ app.post('/api/wallet/premium-numbers/purchase', async (req, res) => {
 
 
 // ============================================================================
-// [SHOP-PHASE-1] ระบบคำขอเปิดร้านค้า + ประเภทร้านกลาง + อนุมัติร้านฝั่งแอดมิน
+// [SHOP-PHASE-1] ระบบคำขอเปิดร้านค้า + โปรไฟล์เจ้าของร้าน + อนุมัติฝั่งแอดมิน
 // ============================================================================
 
 // 1. ดึงรายการประเภทร้านค้ากลาง (ไม่ฝังโค้ด)
@@ -14282,7 +14282,48 @@ app.get('/api/shop-types', async (req, res) => {
     }
 });
 
-// 2. เช็กสถานะร้านค้าทั้งหมดของ User (ใช้ตัดสินใจซ่อนปุ่มขอเปิดร้าน + เปิดเมนู Sidebar ร้านค้า)
+// 2. ดึงข้อมูลเจ้าของร้าน + รูป Profile + ที่อยู่เดิมในระบบ (แสดงแบบอ่านอย่างเดียว ห้ามแก้)
+app.get('/api/shops/applicant-profile', async (req, res) => {
+    const account_id = String(req.query.account_id || '').trim();
+    if (!account_id) {
+        return res.status(400).json({ success: false, message: 'กรุณาระบุ account_id' });
+    }
+    try {
+        const result = await pgPool.query(
+            `SELECT
+                ua.account_id,
+                ua.username_phone AS phone,
+                ua.village_id,
+                up.profile_id,
+                up.first_name,
+                up.last_name,
+                up.nickname,
+                up.house_no,
+                up.citizen_id,
+                (
+                    SELECT cpm.image_url
+                    FROM citizen_profiles_media cpm
+                    WHERE cpm.profile_id = up.profile_id AND cpm.is_active = TRUE
+                    ORDER BY cpm.uploaded_at DESC
+                    LIMIT 1
+                ) AS profile_image_url
+             FROM user_accounts ua
+             LEFT JOIN user_profiles up ON ua.profile_id = up.profile_id
+             WHERE ua.account_id = $1
+             LIMIT 1`,
+            [account_id]
+        );
+        if (result.rows.length === 0) {
+            return res.status(404).json({ success: false, message: 'ไม่พบข้อมูลผู้ใช้' });
+        }
+        return res.json({ success: true, profile: result.rows[0] });
+    } catch (err) {
+        console.error('[SHOP] GET /api/shops/applicant-profile error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 3. เช็กสถานะร้านค้าทั้งหมดของ User (ใช้ตัดสินใจซ่อนปุ่มขอเปิดร้าน + เปิดเมนู Sidebar ร้านค้า)
 app.get('/api/shops/my', async (req, res) => {
     const account_id = String(req.query.account_id || '').trim();
     if (!account_id) {
@@ -14313,7 +14354,8 @@ app.get('/api/shops/my', async (req, res) => {
         return res.status(500).json({ success: false, message: err.message });
     }
 });
-// 3. ยื่นคำขอเปิดร้านค้าใหม่ (1 User เปิดได้มากกว่า 1 ร้าน)
+
+// 4. ยื่นคำขอเปิดร้านค้าใหม่ (1 User เปิดได้หลายร้าน, บังคับพิกัด GPS ณ ที่ตั้งร้าน, แยกตารางที่อยู่ใหม่)
 app.post('/api/shops/apply', async (req, res) => {
     const {
         owner_account_id,
@@ -14322,7 +14364,11 @@ app.post('/api/shops/apply', async (req, res) => {
         shop_name,
         description,
         logo_url,
-        address,
+        cover_image_url,
+        operating_hours,
+        use_registered_address = true,
+        registered_address,
+        new_address,
         lat,
         lng,
         phone,
@@ -14332,29 +14378,40 @@ app.post('/api/shops/apply', async (req, res) => {
     } = req.body || {};
 
     if (!owner_account_id || !shop_type_id || !String(shop_name || '').trim()) {
-        return res.status(400).json({
-            success: false,
-            message: 'กรุณากรอกข้อมูลที่จำเป็นให้ครบ (ชื่อร้าน และประเภทร้านค้า)'
-        });
+        return res.status(400).json({ success: false, message: 'กรุณากรอกชื่อร้านและเลือกประเภทร้านค้า' });
+    }
+    if (lat === undefined || lat === null || lat === '' || lng === undefined || lng === null || lng === '') {
+        return res.status(400).json({ success: false, message: 'กรุณากดดึงพิกัด GPS ณ ที่ตั้งร้านค้าของคุณก่อนส่งคำขอ' });
     }
 
+    const finalAddress = use_registered_address
+        ? String(registered_address || '').trim()
+        : String(new_address || '').trim();
+
+    if (!use_registered_address && !finalAddress) {
+        return res.status(400).json({ success: false, message: 'กรุณากรอกที่อยู่ร้านค้าใหม่' });
+    }
+
+    const client = await pgPool.connect();
     try {
-        // ผูกกระเป๋าเงินอัตโนมัติ (ถ้าหน้าบ้านไม่ได้ส่ง wallet_id มา ให้ดึงกระเป๋าหลักของ User)
+        await client.query('BEGIN');
+
         let targetWalletId = wallet_id || null;
         if (!targetWalletId) {
-            const wRes = await pgPool.query(
+            const wRes = await client.query(
                 `SELECT wallet_id FROM wallets WHERE account_id = $1 ORDER BY created_at ASC LIMIT 1`,
                 [owner_account_id]
             );
             if (wRes.rows.length > 0) targetWalletId = wRes.rows[0].wallet_id;
         }
 
-        const insertRes = await pgPool.query(
+        const insertRes = await client.query(
             `INSERT INTO shops (
                 owner_account_id, wallet_id, shop_type_id, shop_name, description,
-                logo_url, address, lat, lng, phone, tax_id, branch_name, vat_registered, status
+                logo_url, cover_image_url, operating_hours, address, use_registered_address,
+                lat, lng, phone, tax_id, branch_name, vat_registered, status
              )
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'PENDING')
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'PENDING')
              RETURNING *`,
             [
                 owner_account_id,
@@ -14363,9 +14420,12 @@ app.post('/api/shops/apply', async (req, res) => {
                 String(shop_name).trim(),
                 description ? String(description).trim() : null,
                 logo_url || null,
-                address ? String(address).trim() : null,
-                lat !== undefined && lat !== null && lat !== '' ? Number(lat) : null,
-                lng !== undefined && lng !== null && lng !== '' ? Number(lng) : null,
+                cover_image_url || null,
+                operating_hours ? JSON.stringify(operating_hours) : null,
+                finalAddress || null,
+                Boolean(use_registered_address),
+                Number(lat),
+                Number(lng),
                 phone ? String(phone).trim() : null,
                 tax_id ? String(tax_id).trim() : null,
                 branch_name ? String(branch_name).trim() : 'สำนักงานใหญ่',
@@ -14373,18 +14433,33 @@ app.post('/api/shops/apply', async (req, res) => {
             ]
         );
 
+        const newShop = insertRes.rows[0];
+
+        // ถ้าเพิ่มที่อยู่ใหม่ บันทึกลงตาราง shop_addresses แยกไว้ชัดเจน
+        if (!use_registered_address) {
+            await client.query(
+                `INSERT INTO shop_addresses (shop_id, address_line, lat, lng, is_primary)
+                 VALUES ($1, $2, $3, $4, TRUE)`,
+                [newShop.shop_id, finalAddress, Number(lat), Number(lng)]
+            );
+        }
+
+        await client.query('COMMIT');
         return res.json({
             success: true,
-            shop: insertRes.rows[0],
+            shop: newShop,
             message: 'ส่งคำขอเปิดร้านค้าเรียบร้อยแล้ว กรุณารอแอดมินตรวจสอบและอนุมัติ'
         });
     } catch (err) {
+        await client.query('ROLLBACK');
         console.error('[SHOP] POST /api/shops/apply error:', err);
         return res.status(500).json({ success: false, message: err.message });
+    } finally {
+        client.release();
     }
 });
 
-// 4. [ADMIN] ดึงรายการคำขอเปิดร้าน / ร้านค้าทั้งหมด (สำหรับ emp.banrao.life)
+// 5. [ADMIN] ดึงรายการคำขอเปิดร้าน / ร้านค้าทั้งหมด พร้อมข้อมูลโปรไฟล์เจ้าของร้าน
 app.get('/api/admin/shops', async (req, res) => {
     const status = String(req.query.status || 'ALL').toUpperCase();
     try {
@@ -14395,10 +14470,25 @@ app.get('/api/admin/shops', async (req, res) => {
             whereSql = `WHERE s.status = $1`;
         }
         const result = await pgPool.query(
-            `SELECT s.*, t.name_th AS shop_type_name, w.public_code AS wallet_public_code
+            `SELECT
+                s.*,
+                t.name_th AS shop_type_name,
+                w.public_code AS wallet_public_code,
+                ua.username_phone AS owner_phone,
+                up.first_name AS owner_first_name,
+                up.last_name AS owner_last_name,
+                (
+                    SELECT cpm.image_url
+                    FROM citizen_profiles_media cpm
+                    WHERE cpm.profile_id = up.profile_id AND cpm.is_active = TRUE
+                    ORDER BY cpm.uploaded_at DESC
+                    LIMIT 1
+                ) AS owner_profile_image
              FROM shops s
              LEFT JOIN master_shop_types t ON s.shop_type_id = t.shop_type_id
              LEFT JOIN wallets w ON s.wallet_id = w.wallet_id
+             LEFT JOIN user_accounts ua ON s.owner_account_id = ua.account_id
+             LEFT JOIN user_profiles up ON ua.profile_id = up.profile_id
              ${whereSql}
              ORDER BY
                 CASE WHEN s.status = 'PENDING' THEN 0 ELSE 1 END,
@@ -14412,7 +14502,7 @@ app.get('/api/admin/shops', async (req, res) => {
     }
 });
 
-// 5. [ADMIN] อนุมัติ / ปฏิเสธ / ระงับร้านค้า
+// 6. [ADMIN] อนุมัติ / ปฏิเสธ / ระงับร้านค้า
 app.patch('/api/admin/shops/:shop_id/review', async (req, res) => {
     const { shop_id } = req.params;
     const { action, reject_reason, admin_id } = req.body || {};
