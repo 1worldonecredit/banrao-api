@@ -14313,7 +14313,6 @@ app.get('/api/shops/my', async (req, res) => {
         return res.status(500).json({ success: false, message: err.message });
     }
 });
-
 // 3. ยื่นคำขอเปิดร้านค้าใหม่ (1 User เปิดได้มากกว่า 1 ร้าน)
 app.post('/api/shops/apply', async (req, res) => {
     const {
@@ -14343,7 +14342,116 @@ app.post('/api/shops/apply', async (req, res) => {
         // ผูกกระเป๋าเงินอัตโนมัติ (ถ้าหน้าบ้านไม่ได้ส่ง wallet_id มา ให้ดึงกระเป๋าหลักของ User)
         let targetWalletId = wallet_id || null;
         if (!targetWalletId) {
-            const wRes = await pgPool
+            const wRes = await pgPool.query(
+                `SELECT wallet_id FROM wallets WHERE account_id = $1 ORDER BY created_at ASC LIMIT 1`,
+                [owner_account_id]
+            );
+            if (wRes.rows.length > 0) targetWalletId = wRes.rows[0].wallet_id;
+        }
+
+        const insertRes = await pgPool.query(
+            `INSERT INTO shops (
+                owner_account_id, wallet_id, shop_type_id, shop_name, description,
+                logo_url, address, lat, lng, phone, tax_id, branch_name, vat_registered, status
+             )
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'PENDING')
+             RETURNING *`,
+            [
+                owner_account_id,
+                targetWalletId,
+                Number(shop_type_id),
+                String(shop_name).trim(),
+                description ? String(description).trim() : null,
+                logo_url || null,
+                address ? String(address).trim() : null,
+                lat !== undefined && lat !== null && lat !== '' ? Number(lat) : null,
+                lng !== undefined && lng !== null && lng !== '' ? Number(lng) : null,
+                phone ? String(phone).trim() : null,
+                tax_id ? String(tax_id).trim() : null,
+                branch_name ? String(branch_name).trim() : 'สำนักงานใหญ่',
+                Boolean(vat_registered)
+            ]
+        );
+
+        return res.json({
+            success: true,
+            shop: insertRes.rows[0],
+            message: 'ส่งคำขอเปิดร้านค้าเรียบร้อยแล้ว กรุณารอแอดมินตรวจสอบและอนุมัติ'
+        });
+    } catch (err) {
+        console.error('[SHOP] POST /api/shops/apply error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 4. [ADMIN] ดึงรายการคำขอเปิดร้าน / ร้านค้าทั้งหมด (สำหรับ emp.banrao.life)
+app.get('/api/admin/shops', async (req, res) => {
+    const status = String(req.query.status || 'ALL').toUpperCase();
+    try {
+        const params = [];
+        let whereSql = '';
+        if (status !== 'ALL') {
+            params.push(status);
+            whereSql = `WHERE s.status = $1`;
+        }
+        const result = await pgPool.query(
+            `SELECT s.*, t.name_th AS shop_type_name, w.public_code AS wallet_public_code
+             FROM shops s
+             LEFT JOIN master_shop_types t ON s.shop_type_id = t.shop_type_id
+             LEFT JOIN wallets w ON s.wallet_id = w.wallet_id
+             ${whereSql}
+             ORDER BY
+                CASE WHEN s.status = 'PENDING' THEN 0 ELSE 1 END,
+                s.created_at DESC`,
+            params
+        );
+        return res.json({ success: true, items: result.rows });
+    } catch (err) {
+        console.error('[ADMIN-SHOP] GET /api/admin/shops error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 5. [ADMIN] อนุมัติ / ปฏิเสธ / ระงับร้านค้า
+app.patch('/api/admin/shops/:shop_id/review', async (req, res) => {
+    const { shop_id } = req.params;
+    const { action, reject_reason, admin_id } = req.body || {};
+    const validActions = {
+        APPROVE: 'APPROVED',
+        REJECT: 'REJECTED',
+        SUSPEND: 'SUSPENDED',
+        CLOSE: 'CLOSED'
+    };
+    const nextStatus = validActions[String(action || '').toUpperCase()];
+    if (!nextStatus) {
+        return res.status(400).json({ success: false, message: 'ระบุ action ไม่ถูกต้อง (APPROVE / REJECT / SUSPEND / CLOSE)' });
+    }
+
+    try {
+        const result = await pgPool.query(
+            `UPDATE shops
+             SET status = $1,
+                 reject_reason = $2,
+                 approved_at = CASE WHEN $1 = 'APPROVED' THEN NOW() ELSE approved_at END,
+                 approved_by = CASE WHEN $1 = 'APPROVED' THEN COALESCE($3::uuid, approved_by) ELSE approved_by END,
+                 updated_at = NOW()
+             WHERE shop_id = $4
+             RETURNING *`,
+            [nextStatus, reject_reason || null, admin_id || null, shop_id]
+        );
+        if (result.rows.length === 0) {
+            return res.status(404).json({ success: false, message: 'ไม่พบร้านค้านี้ในระบบ' });
+        }
+        return res.json({
+            success: true,
+            shop: result.rows[0],
+            message: `อัปเดตสถานะร้านค้าเป็น ${nextStatus} เรียบร้อยแล้ว`
+        });
+    } catch (err) {
+        console.error('[ADMIN-SHOP] PATCH /api/admin/shops/:shop_id/review error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
 
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
