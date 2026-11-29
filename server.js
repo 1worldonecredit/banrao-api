@@ -14171,7 +14171,7 @@ app.post('/api/wallet/premium-numbers/purchase', async (req, res) => {
 
         // 2) ล็อกแถวกระเป๋าเงินของลูกค้า
         const walletRes = await client.query(
-            `SELECT * FROM wallets WHERE id = $1 AND account_id = $2 FOR UPDATE`,
+            `SELECT * FROM wallets WHERE wallet_id = $1 AND account_id = $2 FOR UPDATE`,
             [wallet_id, account_id]
         );
         if (walletRes.rows.length === 0) {
@@ -14195,13 +14195,12 @@ app.post('/api/wallet/premium-numbers/purchase', async (req, res) => {
         const newBalance = currentBalance - price;
 
         // 3) หักเงินและเปลี่ยน public_code เป็นเลขใหม่ (ไม่กระทบ wallet_id และประวัติเดิม)
-        await client.query(
+       await client.query(
             `UPDATE wallets
              SET balance = $1, public_code = $2, updated_at = NOW()
-             WHERE id = $3`,
-            [newBalance, newCode, wallet.id]
+             WHERE wallet_id = $3`,
+            [newBalance, newCode, wallet.wallet_id]
         );
-
         // 4) ปิดสถานะเลขสวยเป็น SOLD
         await client.query(
             `UPDATE premium_account_numbers
@@ -14216,8 +14215,8 @@ app.post('/api/wallet/premium-numbers/purchase', async (req, res) => {
             `INSERT INTO wallet_transactions
                 (wallet_id, type, amount, balance_after, title, note, ref_no, created_at)
              VALUES ($1, 'OUT', $2, $3, $4, $5, $6, NOW())`,
-            [
-                wallet.id,
+          [
+                wallet.wallet_id,
                 price,
                 newBalance,
                 `ซื้อเลขสวย ${newCode}`,
