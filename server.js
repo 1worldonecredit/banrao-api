@@ -15420,6 +15420,29 @@ app.put('/api/merchant/products/:item_id', async (req, res) => {
     }
 });
 
+
+
+// ดึงรายการสินค้าที่เปิดขายของร้านค้า (สำหรับหน้าร้านฝั่งลูกค้า)
+app.get('/api/shops/:shop_id/products', async (req, res) => {
+    const { shop_id } = req.params;
+    try {
+        const result = await pgPool.query(
+            `SELECT item_id, shop_id, item_name, description, price,
+                    image_url, image_title, image_description,
+                    allow_dine_in, allow_pickup, allow_delivery, is_available
+             FROM shop_menu_items
+             WHERE shop_id = $1 AND is_available = TRUE
+             ORDER BY item_id DESC`,
+            [shop_id]
+        );
+        return res.json({ success: true, items: result.rows });
+    } catch (err) {
+        console.error('[SHOP] GET /api/shops/:shop_id/products error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
 });
