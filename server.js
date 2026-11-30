@@ -90,14 +90,18 @@ function getR2Client() {
     });
     return r2ClientInstance;
 }
-
 const ALLOWED_R2_FOLDERS = new Set([
     'water/meters',
     'water/bills',
     'water/slips',
     'chat/images',
     'chat/files',
-    'chat/voice'
+    'chat/voice',
+    'shops/covers',
+    'shops/gallery',
+    'shops/menus',
+    'shops/posts',
+    'shops/ads'
 ]);
 
 app.post('/api/media/presign', async (req, res) => {
