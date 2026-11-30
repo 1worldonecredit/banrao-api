@@ -14727,13 +14727,26 @@ app.get('/api/shops/nearby', async (req, res) => {
             typeFilter = `AND s.shop_type_id = $4`;
         }
 
-        const result = await pgPool.query(
+       const result = await pgPool.query(
             `SELECT * FROM (
                 SELECT
                     s.shop_id, s.shop_name, s.description, s.cover_image_url, s.logo_url,
                     s.address, s.lat, s.lng, s.phone, s.operating_hours,
-                    s.is_paid_boost, s.shop_type_id,
+                    s.has_dine_in, s.has_delivery, s.is_paid_boost, s.shop_type_id,
                     t.name_th AS shop_type_name,
+                    TRIM(CONCAT(COALESCE(up.first_name, ''), ' ', COALESCE(up.last_name, ''))) AS owner_name,
+                    (
+                        SELECT cpm.image_url
+                        FROM citizen_profiles_media cpm
+                        WHERE cpm.profile_id = up.profile_id AND cpm.is_active = TRUE
+                        ORDER BY cpm.uploaded_at DESC
+                        LIMIT 1
+                    ) AS owner_profile_image_url,
+                    (
+                        SELECT COALESCE(json_agg(g.image_url ORDER BY g.sort_order ASC, g.created_at ASC), '[]'::json)
+                        FROM shop_galleries g
+                        WHERE g.shop_id = s.shop_id
+                    ) AS gallery_urls,
                     (
                         6371 * acos(
                             LEAST(1, GREATEST(-1,
@@ -14745,6 +14758,8 @@ app.get('/api/shops/nearby', async (req, res) => {
                     ) AS distance_km
                 FROM shops s
                 LEFT JOIN master_shop_types t ON s.shop_type_id = t.shop_type_id
+                LEFT JOIN user_accounts ua ON s.owner_account_id = ua.account_id
+                LEFT JOIN user_profiles up ON ua.profile_id = up.profile_id
                 WHERE s.status = 'APPROVED'
                   AND s.lat IS NOT NULL
                   AND s.lng IS NOT NULL
@@ -14755,7 +14770,6 @@ app.get('/api/shops/nearby', async (req, res) => {
             LIMIT 50`,
             params
         );
-
         return res.json({
             success: true,
             radius_km: radiusKm,
