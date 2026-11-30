@@ -15236,8 +15236,7 @@ app.get('/api/merchant/my-shop', async (req, res) => {
         return res.status(500).json({ success: false, message: err.message });
     }
 });
-
-// 2. แก้ไขข้อมูลร้านค้าของตัวเอง
+// 2. แก้ไขข้อมูลร้านค้าของตัวเอง (ครบทุกฟิลด์ตามหน้าลงทะเบียน)
 app.put('/api/merchant/my-shop/:shop_id', async (req, res) => {
     const { shop_id } = req.params;
     const {
@@ -15249,7 +15248,10 @@ app.put('/api/merchant/my-shop/:shop_id', async (req, res) => {
         cover_image_url,
         operating_hours,
         has_dine_in,
-        has_delivery
+        has_delivery,
+        vat_registered,
+        tax_id,
+        branch_name
     } = req.body;
 
     try {
@@ -15263,8 +15265,11 @@ app.put('/api/merchant/my-shop/:shop_id', async (req, res) => {
                  operating_hours = COALESCE($6::jsonb, operating_hours),
                  has_dine_in = COALESCE($7, has_dine_in),
                  has_delivery = COALESCE($8, has_delivery),
+                 vat_registered = COALESCE($9, vat_registered),
+                 tax_id = COALESCE($10, tax_id),
+                 branch_name = COALESCE($11, branch_name),
                  updated_at = NOW()
-             WHERE shop_id = $9 AND owner_account_id = $10
+             WHERE shop_id = $12 AND owner_account_id = $13
              RETURNING *`,
             [
                 shop_name,
@@ -15275,6 +15280,9 @@ app.put('/api/merchant/my-shop/:shop_id', async (req, res) => {
                 operating_hours ? JSON.stringify(operating_hours) : null,
                 has_dine_in,
                 has_delivery,
+                vat_registered,
+                tax_id,
+                branch_name,
                 shop_id,
                 owner_account_id
             ]
