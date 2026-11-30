@@ -16196,6 +16196,64 @@ app.post('/api/merchant/orders/:order_id/ready', async (req, res) => {
     }
 });
 
+
+// ============================================================================
+// 📱 API ติดตามออเดอร์แบบเรียลไทม์ฝั่งลูกค้า (Buyer My Orders)
+// ============================================================================
+app.get('/api/shops/my-orders', async (req, res) => {
+    const accountId = req.query.account_id;
+    if (!accountId) {
+        return res.status(400).json({ success: false, message: 'กรุณาระบุ account_id' });
+    }
+
+    try {
+        const result = await pgPool.query(
+            `SELECT
+                o.*,
+                s.shop_name,
+                s.cover_image_url AS shop_cover_url,
+                s.phone AS shop_phone,
+                s.address AS shop_address,
+                s.lat AS shop_lat,
+                s.lng AS shop_lng,
+                COALESCE(
+                    (SELECT json_agg(oi ORDER BY oi.created_at ASC)
+                     FROM shop_order_items oi
+                     WHERE oi.order_id = o.order_id),
+                    '[]'::json
+                ) AS items,
+                COALESCE(
+                    (SELECT json_agg(ev ORDER BY ev.created_at ASC)
+                     FROM shop_order_evidences ev
+                     WHERE ev.order_id = o.order_id),
+                    '[]'::json
+                ) AS evidences,
+                COALESCE(
+                    (SELECT json_agg(lg ORDER BY lg.created_at ASC)
+                     FROM shop_order_status_logs lg
+                     WHERE lg.order_id = o.order_id),
+                    '[]'::json
+                ) AS logs
+             FROM shop_orders o
+             JOIN shops s ON o.shop_id = s.shop_id
+             WHERE o.buyer_account_id = $1
+             ORDER BY o.created_at DESC
+             LIMIT 30`,
+            [accountId]
+        );
+
+        const orders = result.rows;
+        const activeCount = orders.filter(
+            (o) => !['COMPLETED', 'REJECTED', 'CANCELLED'].includes(o.status)
+        ).length;
+
+        return res.json({ success: true, active_count: activeCount, orders });
+    } catch (err) {
+        console.error('[SHOP] GET /api/shops/my-orders error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
 });
