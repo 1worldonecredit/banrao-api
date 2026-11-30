@@ -14785,6 +14785,264 @@ app.get('/api/shops/nearby', async (req, res) => {
 });
 
 
+
+// ==========================================
+// 1. ร้านค้าใกล้ฉัน (พร้อมรูป Profile เจ้าของ, ดาวเฉลี่ย, ยอด Like/Follow, ค่า GP/กม.)
+// ==========================================
+app.get('/api/shops/nearby', async (req, res) => {
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    const radiusKm = Number(req.query.radius_km || 5);
+    const shopTypeId = req.query.shop_type_id && req.query.shop_type_id !== 'ALL'
+        ? Number(req.query.shop_type_id)
+        : null;
+
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+        return res.status(400).json({ success: false, message: 'กรุณาระบุพิกัด lat และ lng' });
+    }
+
+    try {
+        const gpRes = await pgPool.query(
+            `SELECT baht_per_km, min_fee FROM sys_delivery_gp_rates WHERE is_active = TRUE ORDER BY rate_id DESC LIMIT 1`
+        );
+        const gpPerKm = Number(gpRes.rows[0]?.baht_per_km ?? 10);
+        const minGpFee = Number(gpRes.rows[0]?.min_fee ?? 10);
+
+        const params = [lat, lng, radiusKm];
+        let typeFilter = '';
+        if (shopTypeId) {
+            params.push(shopTypeId);
+            typeFilter = `AND s.shop_type_id = $4`;
+        }
+
+        const result = await pgPool.query(
+            `SELECT * FROM (
+                SELECT
+                    s.shop_id, s.owner_account_id, s.shop_name, s.description,
+                    s.cover_image_url, s.logo_url, s.address, s.lat, s.lng, s.phone,
+                    s.operating_hours, s.has_dine_in, s.has_delivery, s.is_paid_boost,
+                    s.shop_type_id, t.name_th AS shop_type_name,
+                    TRIM(CONCAT(COALESCE(up.first_name, ''), ' ', COALESCE(up.last_name, ''))) AS owner_name,
+                    (
+                        SELECT cpm.image_url FROM citizen_profiles_media cpm
+                        WHERE cpm.profile_id = up.profile_id AND cpm.is_active = TRUE
+                        ORDER BY cpm.uploaded_at DESC LIMIT 1
+                    ) AS owner_profile_image_url,
+                    (SELECT COUNT(*)::int FROM shop_interactions si WHERE si.shop_id = s.shop_id AND si.interaction_type = 'LIKE') AS like_count,
+                    (SELECT COUNT(*)::int FROM shop_interactions si WHERE si.shop_id = s.shop_id AND si.interaction_type = 'FOLLOW') AS follower_count,
+                    (SELECT COUNT(*)::int FROM shop_reviews sr WHERE sr.shop_id = s.shop_id) AS review_count,
+                    COALESCE((SELECT ROUND(AVG(sr.rating_overall), 1) FROM shop_reviews sr WHERE sr.shop_id = s.shop_id), 0) AS avg_rating,
+                    (
+                        SELECT COALESCE(json_agg(g.image_url ORDER BY g.sort_order ASC, g.created_at ASC), '[]'::json)
+                        FROM shop_galleries g WHERE g.shop_id = s.shop_id
+                    ) AS gallery_urls,
+                    (
+                        6371 * acos(LEAST(1, GREATEST(-1,
+                            cos(radians($1)) * cos(radians(s.lat)) *
+                            cos(radians(s.lng) - radians($2)) +
+                            sin(radians($1)) * sin(radians(s.lat))
+                        )))
+                    ) AS distance_km
+                FROM shops s
+                LEFT JOIN master_shop_types t ON s.shop_type_id = t.shop_type_id
+                LEFT JOIN user_accounts ua ON s.owner_account_id = ua.account_id
+                LEFT JOIN user_profiles up ON ua.profile_id = up.profile_id
+                WHERE s.status = 'APPROVED' AND s.lat IS NOT NULL AND s.lng IS NOT NULL
+                  ${typeFilter}
+            ) sub
+            WHERE sub.distance_km <= $3
+            ORDER BY sub.is_paid_boost DESC, sub.distance_km ASC
+            LIMIT 50`,
+            params
+        );
+
+        return res.json({
+            success: true,
+            radius_km: radiusKm,
+            gp_per_km: gpPerKm,
+            min_gp_fee: minGpFee,
+            items: result.rows.map((r) => {
+                const dist = Number(Number(r.distance_km).toFixed(2));
+                const deliveryFee = Math.max(minGpFee, Math.ceil(dist) * gpPerKm);
+                return { ...r, distance_km: dist, delivery_fee: deliveryFee, gp_per_km: gpPerKm };
+            })
+        });
+    } catch (err) {
+        console.error('[SHOP] GET /api/shops/nearby error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// ==========================================
+// 2. รายละเอียดร้านแบบเต็ม (ดาว 4 ด้าน, รีวิว, เมนู, โพสต์กิจกรรม+คอมเม้นต์)
+// ==========================================
+app.get('/api/shops/:shop_id/detail', async (req, res) => {
+    const { shop_id } = req.params;
+    const account_id = String(req.query.account_id || '').trim();
+
+    try {
+        const [statsRes, userIntRes, reviewsRes, menuRes, postsRes] = await Promise.all([
+            pgPool.query(
+                `SELECT
+                    COUNT(*)::int AS review_count,
+                    COALESCE(ROUND(AVG(rating_cleanliness), 1), 0) AS avg_cleanliness,
+                    COALESCE(ROUND(AVG(rating_service), 1), 0) AS avg_service,
+                    COALESCE(ROUND(AVG(rating_taste), 1), 0) AS avg_taste,
+                    COALESCE(ROUND(AVG(rating_overall), 1), 0) AS avg_overall,
+                    (SELECT COUNT(*)::int FROM shop_interactions WHERE shop_id = $1 AND interaction_type = 'LIKE') AS like_count,
+                    (SELECT COUNT(*)::int FROM shop_interactions WHERE shop_id = $1 AND interaction_type = 'FOLLOW') AS follower_count
+                 FROM shop_reviews WHERE shop_id = $1`,
+                [shop_id]
+            ),
+            account_id
+                ? pgPool.query(
+                    `SELECT interaction_type FROM shop_interactions WHERE shop_id = $1 AND account_id = $2`,
+                    [shop_id, account_id]
+                )
+                : Promise.resolve({ rows: [] }),
+            pgPool.query(
+                `SELECT sr.*,
+                    TRIM(CONCAT(COALESCE(up.first_name, ''), ' ', COALESCE(up.last_name, ''))) AS reviewer_name,
+                    (SELECT cpm.image_url FROM citizen_profiles_media cpm WHERE cpm.profile_id = up.profile_id AND cpm.is_active = TRUE ORDER BY cpm.uploaded_at DESC LIMIT 1) AS reviewer_avatar
+                 FROM shop_reviews sr
+                 LEFT JOIN user_accounts ua ON sr.account_id = ua.account_id
+                 LEFT JOIN user_profiles up ON ua.profile_id = up.profile_id
+                 WHERE sr.shop_id = $1
+                 ORDER BY sr.created_at DESC LIMIT 30`,
+                [shop_id]
+            ),
+            pgPool.query(
+                `SELECT * FROM shop_menu_items WHERE shop_id = $1 AND is_available = TRUE ORDER BY created_at DESC`,
+                [shop_id]
+            ),
+            pgPool.query(
+                `SELECT sp.*,
+                    (
+                        SELECT COALESCE(json_agg(json_build_object(
+                            'comment_id', c.comment_id,
+                            'comment_text', c.comment_text,
+                            'created_at', c.created_at,
+                            'author_name', TRIM(CONCAT(COALESCE(up2.first_name, ''), ' ', COALESCE(up2.last_name, '')))
+                        ) ORDER BY c.created_at ASC), '[]'::json)
+                        FROM shop_post_comments c
+                        LEFT JOIN user_accounts ua2 ON c.account_id = ua2.account_id
+                        LEFT JOIN user_profiles up2 ON ua2.profile_id = up2.profile_id
+                        WHERE c.post_id = sp.post_id
+                    ) AS comments
+                 FROM shop_posts sp
+                 WHERE sp.shop_id = $1
+                 ORDER BY sp.created_at DESC LIMIT 20`,
+                [shop_id]
+            )
+        ]);
+
+        const types = userIntRes.rows.map((r) => r.interaction_type);
+        return res.json({
+            success: true,
+            stats: statsRes.rows[0],
+            liked: types.includes('LIKE'),
+            followed: types.includes('FOLLOW'),
+            reviews: reviewsRes.rows,
+            menu_items: menuRes.rows,
+            posts: postsRes.rows
+        });
+    } catch (err) {
+        console.error('[SHOP] GET detail error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// ==========================================
+// 3. กด Like / ติดตามร้าน (Toggle)
+// ==========================================
+app.post('/api/shops/:shop_id/toggle-interaction', async (req, res) => {
+    const { shop_id } = req.params;
+    const { account_id, type } = req.body || {};
+    if (!account_id || !['LIKE', 'FOLLOW'].includes(type)) {
+        return res.status(400).json({ success: false, message: 'ข้อมูลไม่ครบถ้วน' });
+    }
+    try {
+        const exists = await pgPool.query(
+            `SELECT interaction_id FROM shop_interactions WHERE shop_id = $1 AND account_id = $2 AND interaction_type = $3`,
+            [shop_id, account_id, type]
+        );
+        let active = false;
+        if (exists.rows.length > 0) {
+            await pgPool.query(`DELETE FROM shop_interactions WHERE interaction_id = $1`, [exists.rows[0].interaction_id]);
+        } else {
+            await pgPool.query(
+                `INSERT INTO shop_interactions (shop_id, account_id, interaction_type) VALUES ($1, $2, $3)`,
+                [shop_id, account_id, type]
+            );
+            active = true;
+        }
+        const countRes = await pgPool.query(
+            `SELECT COUNT(*)::int AS cnt FROM shop_interactions WHERE shop_id = $1 AND interaction_type = $2`,
+            [shop_id, type]
+        );
+        return res.json({ success: true, active, count: countRes.rows[0].cnt });
+    } catch (err) {
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// ==========================================
+// 4. ส่งรีวิวและคะแนนดาว 3 ด้าน
+// ==========================================
+app.post('/api/shops/:shop_id/reviews', async (req, res) => {
+    const { shop_id } = req.params;
+    const { account_id, rating_cleanliness, rating_service, rating_taste, comment } = req.body || {};
+    if (!account_id) return res.status(400).json({ success: false, message: 'กรุณาเข้าสู่ระบบก่อนรีวิว' });
+    try {
+        const ins = await pgPool.query(
+            `INSERT INTO shop_reviews (shop_id, account_id, rating_cleanliness, rating_service, rating_taste, comment)
+             VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
+            [shop_id, account_id, Number(rating_cleanliness || 5), Number(rating_service || 5), Number(rating_taste || 5), String(comment || '').trim()]
+        );
+        return res.json({ success: true, review: ins.rows[0] });
+    } catch (err) {
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// ==========================================
+// 5. โพสต์รูปกิจกรรมร้านค้า & คอมเม้นต์ใต้โพสต์
+// ==========================================
+app.post('/api/shops/:shop_id/posts', async (req, res) => {
+    const { shop_id } = req.params;
+    const { author_account_id, title, caption, image_url } = req.body || {};
+    if (!author_account_id || !title || !image_url) {
+        return res.status(400).json({ success: false, message: 'กรุณาระบุชื่อภาพและรูปกิจกรรม' });
+    }
+    try {
+        const ins = await pgPool.query(
+            `INSERT INTO shop_posts (shop_id, author_account_id, title, caption, image_url)
+             VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+            [shop_id, author_account_id, String(title).trim(), String(caption || '').trim(), image_url]
+        );
+        return res.json({ success: true, post: ins.rows[0] });
+    } catch (err) {
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+app.post('/api/shops/posts/:post_id/comments', async (req, res) => {
+    const { post_id } = req.params;
+    const { account_id, comment_text } = req.body || {};
+    if (!account_id || !String(comment_text || '').trim()) {
+        return res.status(400).json({ success: false, message: 'กรุณาพิมพ์ข้อความคอมเม้นต์' });
+    }
+    try {
+        const ins = await pgPool.query(
+            `INSERT INTO shop_post_comments (post_id, account_id, comment_text) VALUES ($1, $2, $3) RETURNING *`,
+            [post_id, account_id, String(comment_text).trim()]
+        );
+        return res.json({ success: true, comment: ins.rows[0] });
+    } catch (err) {
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
 });
