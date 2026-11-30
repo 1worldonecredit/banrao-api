@@ -15043,6 +15043,147 @@ app.post('/api/shops/posts/:post_id/comments', async (req, res) => {
     }
 });
 
+
+
+// ============================================================================
+// 1. GET /api/admin/shops/requests?status=PENDING|APPROVED|REJECTED|ALL
+// ดึงรายการคำขอเปิดร้านค้า + ข้อมูลผู้สมัคร + สถานะ Free / VIP + รูปแกลเลอรี
+// ============================================================================
+app.get("/api/admin/shops/requests", async (req, res) => {
+  try {
+    const status = (req.query.status || "PENDING").toUpperCase();
+    const params = [];
+    let whereClause = "";
+
+    if (status !== "ALL") {
+      params.push(status);
+      whereClause = `WHERE s.status = $1`;
+    }
+
+    const sql = `
+      SELECT
+        s.shop_id,
+        s.owner_account_id,
+        s.shop_type_id,
+        COALESCE(mt.name_th, 'ร้านค้าชุมชน') AS shop_type_name,
+        s.shop_name,
+        s.description,
+        s.cover_image_url,
+        s.address,
+        s.lat,
+        s.lng,
+        s.phone AS shop_phone,
+        s.tax_id,
+        s.branch_name,
+        s.vat_registered,
+        s.operating_hours,
+        s.use_registered_address,
+        s.has_dine_in,
+        s.has_delivery,
+        s.status,
+        s.reject_reason,
+        s.approved_at,
+        s.approved_by,
+        s.created_at,
+        -- ข้อมูลผู้ยื่นคำขอ + สถานะ Free / VIP
+        ua.username_phone AS owner_phone,
+        COALESCE(ua.tier_code, 'FREE') AS tier_code,
+        CASE
+          WHEN UPPER(COALESCE(ua.tier_code, '')) LIKE '%VIP%' THEN 'VIP'
+          ELSE 'Free'
+        END AS member_tier_label,
+        TRIM(COALESCE(up.first_name, '') || ' ' || COALESCE(up.last_name, '')) AS owner_full_name,
+        up.nickname AS owner_nickname,
+        -- ข้อมูลแอดมินผู้อนุมัติ (ถ้ามี)
+        TRIM(COALESCE(emp.first_name, '') || ' ' || COALESCE(emp.last_name, '')) AS approved_by_name,
+        -- รูปแกลเลอรีของร้าน
+        COALESCE(
+          (
+            SELECT json_agg(g.image_url ORDER BY g.sort_order ASC, g.created_at ASC)
+            FROM shop_galleries g
+            WHERE g.shop_id = s.shop_id
+          ),
+          '[]'::json
+        ) AS gallery_urls
+      FROM shops s
+      LEFT JOIN master_shop_types mt ON mt.shop_type_id = s.shop_type_id
+      LEFT JOIN user_accounts ua ON ua.account_id = s.owner_account_id
+      LEFT JOIN user_profiles up ON up.profile_id = ua.profile_id
+      LEFT JOIN hr_employees emp ON emp.account_id = s.approved_by
+      ${whereClause}
+      ORDER BY
+        CASE WHEN s.status = 'PENDING' THEN 0 ELSE 1 END,
+        s.created_at DESC
+    `;
+
+    const result = await pool.query(sql, params);
+    res.json({ success: true, items: result.rows });
+  } catch (err) {
+    console.error("GET /api/admin/shops/requests error:", err);
+    res.status(500).json({ success: false, message: "โหลดรายการคำขอเปิดร้านไม่สำเร็จ" });
+  }
+});
+
+// ============================================================================
+// 2. POST /api/admin/shops/:shop_id/review
+// อนุมัติ (APPROVE) หรือ ไม่อนุมัติ (REJECT) พร้อมบังคับตรวจสอบ PIN ของแอดมิน
+// ============================================================================
+app.post("/api/admin/shops/:shop_id/review", async (req, res) => {
+  try {
+    const { shop_id } = req.params;
+    const { action, reject_reason, pin, admin_account_id } = req.body;
+
+    if (!admin_account_id) {
+      return res.status(401).json({ success: false, message: "ไม่พบรหัสบัญชีแอดมิน" });
+    }
+    if (!pin || String(pin).trim().length < 4) {
+      return res.status(400).json({ success: false, message: "กรุณากรอกรหัส PIN เพื่อยืนยัน" });
+    }
+    if (!["APPROVE", "REJECT"].includes(action)) {
+      return res.status(400).json({ success: false, message: "คำสั่งไม่ถูกต้อง (ต้องเป็น APPROVE หรือ REJECT)" });
+    }
+    if (action === "REJECT" && !String(reject_reason || "").trim()) {
+      return res.status(400).json({ success: false, message: "กรุณาระบุเหตุผลที่ไม่อนุมัติ" });
+    }
+
+    // TODO: ตรวจสอบ PIN ของ admin_account_id (จะเสียบ Query ตาราง PIN จริงให้ทันทีหลังได้ผล SQL)
+    const isPinValid = await verifyAdminPin(pool, admin_account_id, pin);
+    if (!isPinValid) {
+      return res.status(403).json({ success: false, message: "รหัส PIN ไม่ถูกต้อง" });
+    }
+
+    const newStatus = action === "APPROVE" ? "APPROVED" : "REJECTED";
+    const reason = action === "REJECT" ? String(reject_reason).trim() : null;
+
+    const updateRes = await pool.query(
+      `
+      UPDATE shops
+      SET status = $1,
+          reject_reason = $2,
+          approved_by = $3,
+          approved_at = NOW(),
+          updated_at = NOW()
+      WHERE shop_id = $4
+      RETURNING shop_id, shop_name, status, approved_by, approved_at, reject_reason
+      `,
+      [newStatus, reason, admin_account_id, shop_id]
+    );
+
+    if (updateRes.rowCount === 0) {
+      return res.status(404).json({ success: false, message: "ไม่พบร้านค้านี้ในระบบ" });
+    }
+
+    res.json({
+      success: true,
+      message: action === "APPROVE" ? "อนุมัติเปิดร้านค้าเรียบร้อยแล้ว" : "ปฏิเสธคำขอเปิดร้านค้าเรียบร้อยแล้ว",
+      shop: updateRes.rows[0],
+    });
+  } catch (err) {
+    console.error("POST /api/admin/shops/:shop_id/review error:", err);
+    res.status(500).json({ success: false, message: "เกิดข้อผิดพลาดในการบันทึกผลการตรวจสอบ" });
+  }
+});
+
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
 });
