@@ -15443,6 +15443,345 @@ app.get('/api/shops/:shop_id/products', async (req, res) => {
 });
 
 
+// ============================================================================
+// 🛒 API ระบบสั่งซื้อ + พักเงินกลาง Wallet Escrow (Checkout)
+// ============================================================================
+
+// 1. ดึงค่าบริการกลาง (GP / ค่าส่ง / ค่าบริการระบบ) + ข้อมูลผู้ซื้อจริง + ยอดเงิน Wallet ปัจจุบัน
+app.get('/api/shops/checkout-context', async (req, res) => {
+    const accountId = req.query.account_id;
+    try {
+        const feeRes = await pgPool.query(
+            `SELECT * FROM sys_shop_fee_settings ORDER BY setting_id ASC LIMIT 1`
+        );
+        const feeSettings = feeRes.rows[0] || {
+            gp_percent: 10,
+            system_fee_percent: 2,
+            buyer_service_fee: 0,
+            delivery_base_fee: 10,
+            delivery_per_km_fee: 10,
+            rider_fee_percent: 10,
+            sla_accept_minutes: 5,
+            sla_prep_minutes: 15,
+            sla_pack_minutes: 5
+        };
+
+        let buyer = null;
+        if (accountId) {
+            const buyerRes = await pgPool.query(
+                `SELECT
+                    ua.account_id,
+                    ua.username_phone,
+                    TRIM(CONCAT(COALESCE(up.first_name, ''), ' ', COALESCE(up.last_name, ''))) AS full_name,
+                    (
+                        SELECT w.balance
+                        FROM wallets w
+                        WHERE w.account_id = ua.account_id AND (w.status IS NULL OR w.status = 'ACTIVE')
+                        ORDER BY CASE WHEN w.owner_type IN ('PERSONAL', 'USER', 'CITIZEN') THEN 0 ELSE 1 END, w.created_at ASC
+                        LIMIT 1
+                    ) AS wallet_balance,
+                    (
+                        SELECT w.locked_balance
+                        FROM wallets w
+                        WHERE w.account_id = ua.account_id AND (w.status IS NULL OR w.status = 'ACTIVE')
+                        ORDER BY CASE WHEN w.owner_type IN ('PERSONAL', 'USER', 'CITIZEN') THEN 0 ELSE 1 END, w.created_at ASC
+                        LIMIT 1
+                    ) AS locked_balance
+                 FROM user_accounts ua
+                 LEFT JOIN user_profiles up ON ua.profile_id = up.profile_id
+                 WHERE ua.account_id = $1
+                 LIMIT 1`,
+                [accountId]
+            );
+            if (buyerRes.rowCount > 0) {
+                buyer = {
+                    account_id: buyerRes.rows[0].account_id,
+                    full_name: buyerRes.rows[0].full_name || buyerRes.rows[0].username_phone,
+                    phone: buyerRes.rows[0].username_phone || '',
+                    wallet_balance: Number(buyerRes.rows[0].wallet_balance || 0),
+                    locked_balance: Number(buyerRes.rows[0].locked_balance || 0)
+                };
+            }
+        }
+
+        return res.json({ success: true, fee_settings: feeSettings, buyer });
+    } catch (err) {
+        console.error('[SHOP] GET /api/shops/checkout-context error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 2. สร้างคำสั่งซื้อ + หักเงินจาก Wallet พักไว้ที่ locked_balance (Escrow) + รันคิว + สร้าง QR Token
+app.post('/api/shops/orders/checkout', async (req, res) => {
+    const {
+        shop_id,
+        buyer_account_id,
+        fulfillment_type = 'DELIVERY',
+        delivery_address,
+        delivery_lat,
+        delivery_lng,
+        buyer_note,
+        items = []
+    } = req.body;
+
+    if (!shop_id || !buyer_account_id || !Array.isArray(items) || items.length === 0) {
+        return res.status(400).json({ success: false, message: 'ข้อมูลคำสั่งซื้อไม่ครบถ้วน' });
+    }
+
+    const client = await pgPool.connect();
+    try {
+        await client.query('BEGIN');
+
+        // 1) ดึงข้อมูลร้านค้า
+        const shopRes = await client.query(
+            `SELECT shop_id, shop_name, lat, lng, status FROM shops WHERE shop_id = $1 LIMIT 1`,
+            [shop_id]
+        );
+        if (shopRes.rowCount === 0 || shopRes.rows[0].status !== 'APPROVED') {
+            throw new Error('ไม่พบร้านค้าหรือร้านค้ายังไม่เปิดให้บริการ');
+        }
+        const shop = shopRes.rows[0];
+
+        // 2) ดึงข้อมูลผู้ซื้อจริง
+        const buyerRes = await client.query(
+            `SELECT ua.username_phone,
+                    TRIM(CONCAT(COALESCE(up.first_name, ''), ' ', COALESCE(up.last_name, ''))) AS full_name
+             FROM user_accounts ua
+             LEFT JOIN user_profiles up ON ua.profile_id = up.profile_id
+             WHERE ua.account_id = $1 LIMIT 1`,
+            [buyer_account_id]
+        );
+        const buyerName = buyerRes.rows[0]?.full_name || buyerRes.rows[0]?.username_phone || 'ลูกค้า Banrao';
+        const buyerPhone = buyerRes.rows[0]?.username_phone || '';
+
+        // 3) ดึงราคาสินค้าจริงจากฐานข้อมูล (ป้องกันการแก้ราคาฝั่งหน้าบ้าน)
+        const itemIds = items.map((i) => i.item_id);
+        const menuRes = await client.query(
+            `SELECT item_id, item_name, price, is_available
+             FROM shop_menu_items
+             WHERE shop_id = $1 AND item_id = ANY($2::uuid[])`,
+            [shop_id, itemIds]
+        );
+        const menuMap = new Map(menuRes.rows.map((m) => [m.item_id, m]));
+
+        let subtotalAmount = 0;
+        const verifiedItems = [];
+        for (const reqItem of items) {
+            const dbItem = menuMap.get(reqItem.item_id);
+            const qty = Math.max(1, parseInt(reqItem.quantity, 10) || 1);
+            if (!dbItem || !dbItem.is_available) {
+                throw new Error(`สินค้า "${reqItem.item_name || ''}" ปิดการขายชั่วคราว`);
+            }
+            const unitPrice = Number(dbItem.price);
+            const lineTotal = Number((unitPrice * qty).toFixed(2));
+            subtotalAmount += lineTotal;
+            verifiedItems.push({
+                item_id: dbItem.item_id,
+                item_name: dbItem.item_name,
+                unit_price: unitPrice,
+                quantity: qty,
+                total_price: lineTotal
+            });
+        }
+        subtotalAmount = Number(subtotalAmount.toFixed(2));
+
+        // 4) ดึงค่าบริการกลางและคำนวณระยะทาง/ค่าส่ง/เวลาเดินทาง/ค่า GP
+        const feeRes = await client.query(
+            `SELECT * FROM sys_shop_fee_settings ORDER BY setting_id ASC LIMIT 1`
+        );
+        const fee = feeRes.rows[0] || {
+            gp_percent: 10,
+            system_fee_percent: 2,
+            buyer_service_fee: 0,
+            delivery_base_fee: 10,
+            delivery_per_km_fee: 10,
+            rider_fee_percent: 10,
+            sla_accept_minutes: 5,
+            sla_prep_minutes: 15,
+            sla_pack_minutes: 5
+        };
+
+        let distanceKm = 0;
+        let deliveryFee = 0;
+        let estimatedTravelMinutes = 0;
+
+        if (fulfillment_type === 'DELIVERY') {
+            if (shop.lat && shop.lng && delivery_lat && delivery_lng) {
+                const R = 6371;
+                const toRad = (d) => (d * Math.PI) / 180;
+                const dLat = toRad(Number(delivery_lat) - Number(shop.lat));
+                const dLng = toRad(Number(delivery_lng) - Number(shop.lng));
+                const a =
+                    Math.sin(dLat / 2) ** 2 +
+                    Math.cos(toRad(Number(shop.lat))) *
+                        Math.cos(toRad(Number(delivery_lat))) *
+                        Math.sin(dLng / 2) ** 2;
+                distanceKm = 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+            }
+            const baseFee = Number(fee.delivery_base_fee || 10);
+            const perKmFee = Number(fee.delivery_per_km_fee || 10);
+            deliveryFee = Math.max(baseFee, Math.ceil(distanceKm) * perKmFee);
+            // ประมาณการเวลาเดินทาง (เฉลี่ย 30 กม./ชม. + เวลาเผื่อรับส่ง 5 นาที)
+            estimatedTravelMinutes = Math.max(5, Math.ceil((distanceKm / 30) * 60) + 5);
+        }
+
+        const buyerServiceFee = Number(fee.buyer_service_fee || 0);
+        const totalAmount = Number((subtotalAmount + deliveryFee + buyerServiceFee).toFixed(2));
+
+        const gpPercent = Number(fee.gp_percent || 0);
+        const systemFeePercent = Number(fee.system_fee_percent || 0);
+        const gpAmount = Number(((subtotalAmount * gpPercent) / 100).toFixed(2));
+        const systemFeeAmount = Number(((subtotalAmount * systemFeePercent) / 100).toFixed(2));
+        const merchantNetAmount = Number((subtotalAmount - gpAmount - systemFeeAmount).toFixed(2));
+        const riderFeePercent = Number(fee.rider_fee_percent || 0);
+        const riderNetAmount = Number((deliveryFee * (1 - riderFeePercent / 100)).toFixed(2));
+
+        // 5) ล็อกกระเป๋าเงินผู้ซื้อ (FOR UPDATE) + ตรวจสอบยอดเงิน + โยกเข้า locked_balance (Escrow)
+        const walletRes = await client.query(
+            `SELECT wallet_id, balance, COALESCE(locked_balance, 0) AS locked_balance, public_code
+             FROM wallets
+             WHERE account_id = $1 AND (status IS NULL OR status = 'ACTIVE')
+             ORDER BY CASE WHEN owner_type IN ('PERSONAL', 'USER', 'CITIZEN') THEN 0 ELSE 1 END, created_at ASC
+             LIMIT 1
+             FOR UPDATE`,
+            [buyer_account_id]
+        );
+
+        if (walletRes.rowCount === 0) {
+            throw new Error('ไม่พบกระเป๋าเงิน Banrao Wallet ของคุณ กรุณาเปิดกระเป๋าเงินก่อนสั่งซื้อ');
+        }
+
+        const wallet = walletRes.rows[0];
+        const balanceBefore = Number(wallet.balance || 0);
+        if (balanceBefore < totalAmount) {
+            throw new Error(
+                `ยอดเงินในกระเป๋าไม่เพียงพอ (คงเหลือ ฿${balanceBefore.toLocaleString()} / ต้องชำระ ฿${totalAmount.toLocaleString()})`
+            );
+        }
+
+        const balanceAfter = Number((balanceBefore - totalAmount).toFixed(2));
+        const newLockedBalance = Number((Number(wallet.locked_balance || 0) + totalAmount).toFixed(2));
+
+        await client.query(
+            `UPDATE wallets
+             SET balance = $1, locked_balance = $2, updated_at = NOW()
+             WHERE wallet_id = $3`,
+            [balanceAfter, newLockedBalance, wallet.wallet_id]
+        );
+
+        // 6) รันเลขคิวประจำวันของร้าน + สร้างเลขที่ออเดอร์
+        const queueRes = await client.query(
+            `SELECT COALESCE(MAX(queue_number), 0)::int + 1 AS next_queue
+             FROM shop_orders
+             WHERE shop_id = $1
+               AND (created_at AT TIME ZONE 'Asia/Bangkok')::date = (NOW() AT TIME ZONE 'Asia/Bangkok')::date`,
+            [shop_id]
+        );
+        const queueNumber = queueRes.rows[0].next_queue;
+        const nowStamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+        const rand4 = Math.floor(1000 + Math.random() * 9000);
+        const orderNo = `BR-${nowStamp}-${rand4}`;
+        const walletTxRef = `ESC-${nowStamp}-${rand4}`;
+        const slaAcceptMin = Number(fee.sla_accept_minutes || 5);
+        const slaPrepMin = Number(fee.sla_prep_minutes || 15);
+        const slaPackMin = Number(fee.sla_pack_minutes || 5);
+
+        // 7) บันทึกออเดอร์ลง shop_orders (สร้าง QR Token ด้วย gen_random_uuid)
+        const orderIns = await client.query(
+            `INSERT INTO shop_orders (
+                order_no, shop_id, buyer_account_id, fulfillment_type,
+                delivery_address, delivery_lat, delivery_lng, buyer_note,
+                buyer_name, buyer_phone, queue_number,
+                pickup_qr_token, delivery_qr_token,
+                subtotal_amount, delivery_fee, buyer_service_fee, total_amount,
+                gp_percent, gp_amount, system_fee_percent, system_fee_amount,
+                merchant_net_amount, rider_net_amount,
+                escrow_status, wallet_tx_ref, status,
+                accept_deadline_at, prep_minutes, pack_minutes, estimated_travel_minutes
+            ) VALUES (
+                $1, $2, $3, $4,
+                $5, $6, $7, $8,
+                $9, $10, $11,
+                replace(gen_random_uuid()::text, '-', ''), replace(gen_random_uuid()::text, '-', ''),
+                $12, $13, $14, $15,
+                $16, $17, $18, $19,
+                $20, $21,
+                'HELD', $22, 'PENDING',
+                NOW() + ($23 || ' minutes')::interval, $24, $25, $26
+            ) RETURNING *`,
+            [
+                orderNo, shop_id, buyer_account_id, fulfillment_type,
+                delivery_address || null, delivery_lat || null, delivery_lng || null, buyer_note || '',
+                buyerName, buyerPhone, queueNumber,
+                subtotalAmount, deliveryFee, buyerServiceFee, totalAmount,
+                gpPercent, gpAmount, systemFeePercent, systemFeeAmount,
+                merchantNetAmount, riderNetAmount,
+                walletTxRef, String(slaAcceptMin), slaPrepMin, slaPackMin, estimatedTravelMinutes
+            ]
+        );
+        const order = orderIns.rows[0];
+
+        // 8) บันทึกรายการสินค้าลง shop_order_items
+        for (const vi of verifiedItems) {
+            await client.query(
+                `INSERT INTO shop_order_items (order_id, item_id, item_name, unit_price, quantity, total_price)
+                 VALUES ($1, $2, $3, $4, $5, $6)`,
+                [order.order_id, vi.item_id, vi.item_name, vi.unit_price, vi.quantity, vi.total_price]
+            );
+        }
+
+        // 9) บันทึกประวัติธุรกรรมกระเป๋าเงิน (Append-only)
+        await client.query(
+            `INSERT INTO wallet_transactions (
+                wallet_id, account_id, tx_ref, tx_type, direction,
+                amount, balance_before, balance_after,
+                reference_type, reference_id, counterparty_name,
+                description, note, status, created_by
+            ) VALUES (
+                $1, $2, $3, 'SHOP_ESCROW_HOLD', 'OUT',
+                $4, $5, $6,
+                'SHOP_ORDER', $7, $8,
+                $9, $10, 'HELD', $11
+            )`,
+            [
+                wallet.wallet_id,
+                String(buyer_account_id),
+                walletTxRef,
+                totalAmount,
+                balanceBefore,
+                balanceAfter,
+                String(order.order_id),
+                shop.shop_name,
+                `พักเงินกลางสั่งซื้อสินค้า #${orderNo} (${shop.shop_name})`,
+                buyer_note || '',
+                buyer_account_id
+            ]
+        );
+
+        // 10) บันทึกประวัติสถานะเริ่มต้น
+        await client.query(
+            `INSERT INTO shop_order_status_logs (order_id, from_status, to_status, actor_account_id, actor_role, note)
+             VALUES ($1, NULL, 'PENDING', $2, 'BUYER', $3)`,
+            [order.order_id, buyer_account_id, `ลูกค้าสั่งซื้อสินค้า คิวที่ #${queueNumber} พักเงิน ฿${totalAmount}`]
+        );
+
+        await client.query('COMMIT');
+
+        return res.json({
+            success: true,
+            order,
+            wallet_balance: balanceAfter,
+            locked_balance: newLockedBalance
+        });
+    } catch (err) {
+        await client.query('ROLLBACK');
+        console.error('[SHOP] POST /api/shops/orders/checkout error:', err);
+        return res.status(400).json({ success: false, message: err.message });
+    } finally {
+        client.release();
+    }
+});
+
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
 });
