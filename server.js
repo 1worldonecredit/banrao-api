@@ -15446,8 +15446,7 @@ app.get('/api/shops/:shop_id/products', async (req, res) => {
 // ============================================================================
 // 🛒 API ระบบสั่งซื้อ + พักเงินกลาง Wallet Escrow (Checkout)
 // ============================================================================
-
-// 1. ดึงค่าบริการกลาง (GP / ค่าส่ง / ค่าบริการระบบ) + ข้อมูลผู้ซื้อจริง + ยอดเงิน Wallet ปัจจุบัน
+// 1. ดึงค่าบริการกลาง (GP / ค่าส่ง / ค่าบริการระบบ) + ข้อมูลผู้ซื้อจริง (พร้อมรูปโปรไฟล์) + ยอดเงิน Wallet ปัจจุบัน
 app.get('/api/shops/checkout-context', async (req, res) => {
     const accountId = req.query.account_id;
     try {
@@ -15474,6 +15473,13 @@ app.get('/api/shops/checkout-context', async (req, res) => {
                     ua.username_phone,
                     TRIM(CONCAT(COALESCE(up.first_name, ''), ' ', COALESCE(up.last_name, ''))) AS full_name,
                     (
+                        SELECT cpm.image_url
+                        FROM citizen_profiles_media cpm
+                        WHERE cpm.profile_id = up.profile_id AND cpm.is_active = TRUE
+                        ORDER BY cpm.uploaded_at DESC
+                        LIMIT 1
+                    ) AS avatar_url,
+                    (
                         SELECT w.balance
                         FROM wallets w
                         WHERE w.account_id = ua.account_id AND (w.status IS NULL OR w.status = 'ACTIVE')
@@ -15498,6 +15504,7 @@ app.get('/api/shops/checkout-context', async (req, res) => {
                     account_id: buyerRes.rows[0].account_id,
                     full_name: buyerRes.rows[0].full_name || buyerRes.rows[0].username_phone,
                     phone: buyerRes.rows[0].username_phone || '',
+                    avatar_url: buyerRes.rows[0].avatar_url || null,
                     wallet_balance: Number(buyerRes.rows[0].wallet_balance || 0),
                     locked_balance: Number(buyerRes.rows[0].locked_balance || 0)
                 };
@@ -15776,6 +15783,92 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
     } catch (err) {
         await client.query('ROLLBACK');
         console.error('[SHOP] POST /api/shops/orders/checkout error:', err);
+        return res.status(400).json({ success: false, message: err.message });
+    } finally {
+        client.release();
+    }
+});
+
+
+// 3. ยกเลิกออเดอร์ฝั่งผู้ซื้อ (ได้เฉพาะตอนสถานะ PENDING) พร้อมคืนเงินอัตโนมัติ
+app.post('/api/shops/orders/:order_id/cancel', async (req, res) => {
+    const { order_id } = req.params;
+    const { buyer_account_id, reason = 'ผู้ซื้อยกเลิกคำสั่งซื้อ' } = req.body;
+
+    const client = await pgPool.connect();
+    try {
+        await client.query('BEGIN');
+
+        const ordRes = await client.query(
+            `SELECT * FROM shop_orders WHERE order_id = $1 AND buyer_account_id = $2 FOR UPDATE`,
+            [order_id, buyer_account_id]
+        );
+        if (ordRes.rowCount === 0) throw new Error('ไม่พบคำสั่งซื้อ');
+        const order = ordRes.rows[0];
+        if (order.status !== 'PENDING') {
+            throw new Error('ไม่สามารถยกเลิกได้ เนื่องจากร้านค้ารับออเดอร์แล้ว');
+        }
+
+        // คืนเงินจาก locked_balance กลับเข้า balance
+        const wRes = await client.query(
+            `SELECT wallet_id, balance, COALESCE(locked_balance, 0) AS locked_balance
+             FROM wallets
+             WHERE account_id = $1 AND (status IS NULL OR status = 'ACTIVE')
+             ORDER BY CASE WHEN owner_type IN ('PERSONAL', 'USER', 'CITIZEN') THEN 0 ELSE 1 END, created_at ASC
+             LIMIT 1 FOR UPDATE`,
+            [buyer_account_id]
+        );
+        const wallet = wRes.rows[0];
+        const refundAmount = Number(order.total_amount);
+        const balBefore = Number(wallet.balance);
+        const balAfter = Number((balBefore + refundAmount).toFixed(2));
+        const newLocked = Math.max(0, Number((Number(wallet.locked_balance) - refundAmount).toFixed(2)));
+
+        await client.query(
+            `UPDATE wallets SET balance = $1, locked_balance = $2, updated_at = NOW() WHERE wallet_id = $3`,
+            [balAfter, newLocked, wallet.wallet_id]
+        );
+
+        await client.query(
+            `UPDATE shop_orders
+             SET status = 'CANCELLED', escrow_status = 'REFUNDED', reject_reason = $1, updated_at = NOW()
+             WHERE order_id = $2`,
+            [reason, order_id]
+        );
+
+        await client.query(
+            `INSERT INTO wallet_transactions (
+                wallet_id, account_id, tx_ref, tx_type, direction,
+                amount, balance_before, balance_after,
+                reference_type, reference_id, description, status, created_by
+            ) VALUES (
+                $1, $2, $3, 'SHOP_ESCROW_REFUND', 'IN',
+                $4, $5, $6,
+                'SHOP_ORDER', $7, $8, 'COMPLETED', $9
+            )`,
+            [
+                wallet.wallet_id,
+                String(buyer_account_id),
+                `REF-${order.order_no}`,
+                refundAmount,
+                balBefore,
+                balAfter,
+                String(order.order_id),
+                `คืนเงินยกเลิกคำสั่งซื้อ #${order.order_no}`,
+                buyer_account_id
+            ]
+        );
+
+        await client.query(
+            `INSERT INTO shop_order_status_logs (order_id, from_status, to_status, actor_account_id, actor_role, note)
+             VALUES ($1, 'PENDING', 'CANCELLED', $2, 'BUYER', $3)`,
+            [order.order_id, buyer_account_id, reason]
+        );
+
+        await client.query('COMMIT');
+        return res.json({ success: true, wallet_balance: balAfter });
+    } catch (err) {
+        await client.query('ROLLBACK');
         return res.status(400).json({ success: false, message: err.message });
     } finally {
         client.release();
