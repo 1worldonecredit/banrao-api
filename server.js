@@ -14709,7 +14709,6 @@ app.get('/api/shop/user-context', async (req, res) => {
     }
 });
 
-
 // 4. ดึงร้านค้าที่อนุมัติแล้ว ตามพิกัด GPS ปัจจุบันของผู้ใช้ (เปลี่ยนอัตโนมัติเมื่อย้ายพื้นที่)
 app.get('/api/shops/nearby', async (req, res) => {
     const lat = Number(req.query.lat);
@@ -14731,7 +14730,7 @@ app.get('/api/shops/nearby', async (req, res) => {
             typeFilter = `AND s.shop_type_id = $4`;
         }
 
-       const result = await pgPool.query(
+        const result = await pgPool.query(
             `SELECT * FROM (
                 SELECT
                     s.shop_id, s.shop_name, s.description, s.cover_image_url, s.logo_url,
@@ -14746,6 +14745,11 @@ app.get('/api/shops/nearby', async (req, res) => {
                         ORDER BY cpm.uploaded_at DESC
                         LIMIT 1
                     ) AS owner_profile_image_url,
+                    (
+                        SELECT COUNT(*)::int
+                        FROM shop_menu_items m
+                        WHERE m.shop_id = s.shop_id AND m.is_available = TRUE
+                    ) AS product_count,
                     (
                         SELECT COALESCE(json_agg(g.image_url ORDER BY g.sort_order ASC, g.created_at ASC), '[]'::json)
                         FROM shop_galleries g
@@ -15186,6 +15190,226 @@ app.post("/api/admin/shops/:shop_id/review", async (req, res) => {
     console.error("POST /api/admin/shops/:shop_id/review error:", err);
     res.status(500).json({ success: false, message: "เกิดข้อผิดพลาดในการบันทึกผลการตรวจสอบ" });
   }
+});
+
+// ============================================================================
+// 🏪 API หลังบ้านเจ้าของร้านค้า (Merchant Dashboard)
+// ============================================================================
+
+// 1. ดึงข้อมูลร้านค้าที่อนุมัติแล้วของเจ้าของร้าน + รายการสินค้าทั้งหมด
+app.get('/api/merchant/my-shop', async (req, res) => {
+    const accountId = req.query.account_id;
+    if (!accountId) {
+        return res.status(400).json({ success: false, message: 'กรุณาระบุ account_id' });
+    }
+    try {
+        const shopRes = await pgPool.query(
+            `SELECT s.*, t.name_th AS shop_type_name
+             FROM shops s
+             LEFT JOIN master_shop_types t ON s.shop_type_id = t.shop_type_id
+             WHERE s.owner_account_id = $1 AND s.status = 'APPROVED'
+             ORDER BY s.created_at DESC
+             LIMIT 1`,
+            [accountId]
+        );
+
+        if (shopRes.rowCount === 0) {
+            return res.json({ success: true, shop: null, products: [] });
+        }
+
+        const shop = shopRes.rows[0];
+        const prodRes = await pgPool.query(
+            `SELECT *
+             FROM shop_menu_items
+             WHERE shop_id = $1
+             ORDER BY is_available DESC, item_id DESC`,
+            [shop.shop_id]
+        );
+
+        return res.json({
+            success: true,
+            shop,
+            products: prodRes.rows
+        });
+    } catch (err) {
+        console.error('[MERCHANT] GET /api/merchant/my-shop error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 2. แก้ไขข้อมูลร้านค้าของตัวเอง
+app.put('/api/merchant/my-shop/:shop_id', async (req, res) => {
+    const { shop_id } = req.params;
+    const {
+        owner_account_id,
+        shop_name,
+        description,
+        phone,
+        address,
+        cover_image_url,
+        operating_hours,
+        has_dine_in,
+        has_delivery
+    } = req.body;
+
+    try {
+        const updateRes = await pgPool.query(
+            `UPDATE shops
+             SET shop_name = COALESCE($1, shop_name),
+                 description = COALESCE($2, description),
+                 phone = COALESCE($3, phone),
+                 address = COALESCE($4, address),
+                 cover_image_url = COALESCE($5, cover_image_url),
+                 operating_hours = COALESCE($6::jsonb, operating_hours),
+                 has_dine_in = COALESCE($7, has_dine_in),
+                 has_delivery = COALESCE($8, has_delivery),
+                 updated_at = NOW()
+             WHERE shop_id = $9 AND owner_account_id = $10
+             RETURNING *`,
+            [
+                shop_name,
+                description,
+                phone,
+                address,
+                cover_image_url,
+                operating_hours ? JSON.stringify(operating_hours) : null,
+                has_dine_in,
+                has_delivery,
+                shop_id,
+                owner_account_id
+            ]
+        );
+
+        if (updateRes.rowCount === 0) {
+            return res.status(404).json({ success: false, message: 'ไม่พบร้านค้าหรือไม่มีสิทธิ์แก้ไข' });
+        }
+
+        return res.json({ success: true, shop: updateRes.rows[0] });
+    } catch (err) {
+        console.error('[MERCHANT] PUT /api/merchant/my-shop error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 3. เพิ่มสินค้า / เมนูใหม่ (พร้อมชื่อภาพ, คำอธิบายภาพ, ตัวเลือก กินที่ร้าน / รับเอง / จัดส่ง)
+app.post('/api/merchant/shops/:shop_id/products', async (req, res) => {
+    const { shop_id } = req.params;
+    const {
+        owner_account_id,
+        item_name,
+        description,
+        price,
+        image_url,
+        image_title,
+        image_description,
+        allow_dine_in = true,
+        allow_pickup = true,
+        allow_delivery = true
+    } = req.body;
+
+    if (!item_name || price === undefined || price === '') {
+        return res.status(400).json({ success: false, message: 'กรุณาระบุชื่อสินค้าและราคา' });
+    }
+
+    try {
+        // ตรวจสอบว่าเป็นเจ้าของร้านจริง
+        const ownerCheck = await pgPool.query(
+            `SELECT shop_id FROM shops WHERE shop_id = $1 AND owner_account_id = $2`,
+            [shop_id, owner_account_id]
+        );
+        if (ownerCheck.rowCount === 0) {
+            return res.status(403).json({ success: false, message: 'คุณไม่มีสิทธิ์เพิ่มสินค้าในร้านนี้' });
+        }
+
+        const insRes = await pgPool.query(
+            `INSERT INTO shop_menu_items (
+                shop_id, item_name, description, price, image_url,
+                image_title, image_description,
+                allow_dine_in, allow_pickup, allow_delivery, is_available
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, TRUE)
+            RETURNING *`,
+            [
+                shop_id,
+                item_name.trim(),
+                description || '',
+                Number(price),
+                image_url || null,
+                image_title || '',
+                image_description || '',
+                Boolean(allow_dine_in),
+                Boolean(allow_pickup),
+                Boolean(allow_delivery)
+            ]
+        );
+
+        return res.json({ success: true, product: insRes.rows[0] });
+    } catch (err) {
+        console.error('[MERCHANT] POST products error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 4. แก้ไขสินค้า หรือ เปิด-ปิดการขายชั่วคราว (Soft Toggle ไม่ลบข้อมูล)
+app.put('/api/merchant/products/:item_id', async (req, res) => {
+    const { item_id } = req.params;
+    const {
+        owner_account_id,
+        item_name,
+        description,
+        price,
+        image_url,
+        image_title,
+        image_description,
+        allow_dine_in,
+        allow_pickup,
+        allow_delivery,
+        is_available
+    } = req.body;
+
+    try {
+        const updRes = await pgPool.query(
+            `UPDATE shop_menu_items m
+             SET item_name = COALESCE($1, m.item_name),
+                 description = COALESCE($2, m.description),
+                 price = COALESCE($3, m.price),
+                 image_url = COALESCE($4, m.image_url),
+                 image_title = COALESCE($5, m.image_title),
+                 image_description = COALESCE($6, m.image_description),
+                 allow_dine_in = COALESCE($7, m.allow_dine_in),
+                 allow_pickup = COALESCE($8, m.allow_pickup),
+                 allow_delivery = COALESCE($9, m.allow_delivery),
+                 is_available = COALESCE($10, m.is_available),
+                 updated_at = NOW()
+             FROM shops s
+             WHERE m.shop_id = s.shop_id
+               AND m.item_id = $11
+               AND s.owner_account_id = $12
+             RETURNING m.*`,
+            [
+                item_name,
+                description,
+                price !== undefined ? Number(price) : null,
+                image_url,
+                image_title,
+                image_description,
+                allow_dine_in,
+                allow_pickup,
+                allow_delivery,
+                is_available,
+                item_id,
+                owner_account_id
+            ]
+        );
+
+        if (updRes.rowCount === 0) {
+            return res.status(404).json({ success: false, message: 'ไม่พบสินค้าหรือไม่มีสิทธิ์แก้ไข' });
+        }
+
+        return res.json({ success: true, product: updRes.rows[0] });
+    } catch (err) {
+        console.error('[MERCHANT] PUT products error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
 });
 
 app.listen(port, () => {
