@@ -15875,6 +15875,327 @@ app.post('/api/shops/orders/:order_id/cancel', async (req, res) => {
     }
 });
 
+// ============================================================================
+// 📦 API จัดการออเดอร์ฝั่งเจ้าของร้านค้า (Merchant Orders)
+// ============================================================================
+
+// 1. ดึงรายการออเดอร์ของร้านแบบวันต่อวัน + สรุปยอดรายวัน (GP / ค่าส่ง / รับสุทธิ)
+app.get('/api/merchant/shops/:shop_id/orders', async (req, res) => {
+    const { shop_id } = req.params;
+    const dateStr = req.query.date || new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Bangkok' });
+
+    try {
+        const ordersRes = await pgPool.query(
+            `SELECT
+                o.*,
+                (
+                    SELECT cpm.image_url
+                    FROM user_accounts ua
+                    LEFT JOIN user_profiles up ON ua.profile_id = up.profile_id
+                    LEFT JOIN citizen_profiles_media cpm ON cpm.profile_id = up.profile_id AND cpm.is_active = TRUE
+                    WHERE ua.account_id = o.buyer_account_id
+                    ORDER BY cpm.uploaded_at DESC
+                    LIMIT 1
+                ) AS buyer_avatar_url,
+                COALESCE(
+                    (SELECT json_agg(oi ORDER BY oi.created_at ASC)
+                     FROM shop_order_items oi
+                     WHERE oi.order_id = o.order_id),
+                    '[]'::json
+                ) AS items,
+                COALESCE(
+                    (SELECT json_agg(ev ORDER BY ev.created_at ASC)
+                     FROM shop_order_evidences ev
+                     WHERE ev.order_id = o.order_id),
+                    '[]'::json
+                ) AS evidences
+             FROM shop_orders o
+             WHERE o.shop_id = $1
+               AND (o.created_at AT TIME ZONE 'Asia/Bangkok')::date = $2::date
+             ORDER BY
+               CASE o.status
+                 WHEN 'PENDING' THEN 1
+                 WHEN 'PREPARING' THEN 2
+                 WHEN 'PACKING' THEN 3
+                 WHEN 'READY_FOR_PICKUP' THEN 4
+                 WHEN 'DELIVERING' THEN 5
+                 WHEN 'COMPLETED' THEN 6
+                 ELSE 7
+               END,
+               o.queue_number ASC`,
+            [shop_id, dateStr]
+        );
+
+        const orders = ordersRes.rows;
+
+        // สรุปยอดรายวัน (นับเฉพาะออเดอร์ที่ไม่ถูกยกเลิก/ปฏิเสธ)
+        const activeOrders = orders.filter((o) => !['REJECTED', 'CANCELLED'].includes(o.status));
+        const summary = {
+            date: dateStr,
+            total_orders: orders.length,
+            active_orders: activeOrders.length,
+            pending_count: orders.filter((o) => o.status === 'PENDING').length,
+            subtotal_sum: Number(activeOrders.reduce((s, o) => s + Number(o.subtotal_amount || 0), 0).toFixed(2)),
+            gp_sum: Number(activeOrders.reduce((s, o) => s + Number(o.gp_amount || 0), 0).toFixed(2)),
+            system_fee_sum: Number(activeOrders.reduce((s, o) => s + Number(o.system_fee_amount || 0), 0).toFixed(2)),
+            delivery_fee_sum: Number(activeOrders.reduce((s, o) => s + Number(o.delivery_fee || 0), 0).toFixed(2)),
+            merchant_net_sum: Number(activeOrders.reduce((s, o) => s + Number(o.merchant_net_amount || 0), 0).toFixed(2))
+        };
+
+        return res.json({ success: true, summary, orders });
+    } catch (err) {
+        console.error('[MERCHANT] GET orders error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 2. ร้านค้ากด "รับออเดอร์" → ส่งเข้าครัว/คลัง + เริ่มนับถอยหลังเวลาทำ/แพ็ค
+app.post('/api/merchant/orders/:order_id/accept', async (req, res) => {
+    const { order_id } = req.params;
+    const { merchant_account_id, prep_minutes = 15, pack_minutes = 5 } = req.body;
+
+    const client = await pgPool.connect();
+    try {
+        await client.query('BEGIN');
+
+        const ordRes = await client.query(
+            `SELECT o.*, s.owner_account_id
+             FROM shop_orders o
+             JOIN shops s ON o.shop_id = s.shop_id
+             WHERE o.order_id = $1 FOR UPDATE`,
+            [order_id]
+        );
+        if (ordRes.rowCount === 0) throw new Error('ไม่พบคำสั่งซื้อ');
+        const order = ordRes.rows[0];
+        if (String(order.owner_account_id) !== String(merchant_account_id)) {
+            throw new Error('คุณไม่มีสิทธิ์จัดการออเดอร์นี้');
+        }
+        if (order.status !== 'PENDING') {
+            throw new Error('ออเดอร์นี้ไม่ได้อยู่ในสถานะรอรับแล้ว');
+        }
+
+        const prepMin = Math.max(1, parseInt(prep_minutes, 10) || 15);
+        const packMin = Math.max(1, parseInt(pack_minutes, 10) || 5);
+
+        // ตรวจว่ากดรับเกินเวลา SLA หรือไม่
+        if (order.accept_deadline_at && new Date() > new Date(order.accept_deadline_at)) {
+            const overdueSec = Math.floor((Date.now() - new Date(order.accept_deadline_at).getTime()) / 1000);
+            await client.query(
+                `INSERT INTO shop_order_sla_reports (order_id, stage, responsible_role, responsible_account_id, deadline_at, actual_at, overdue_seconds)
+                 VALUES ($1, 'ACCEPT', 'MERCHANT', $2, $3, NOW(), $4)`,
+                [order_id, merchant_account_id, order.accept_deadline_at, overdueSec]
+            );
+        }
+
+        const updRes = await client.query(
+            `UPDATE shop_orders
+             SET status = 'PREPARING',
+                 accepted_at = NOW(),
+                 prep_minutes = $1,
+                 pack_minutes = $2,
+                 prep_deadline_at = NOW() + ($1 || ' minutes')::interval,
+                 pack_deadline_at = NOW() + (($1 + $2) || ' minutes')::interval,
+                 updated_at = NOW()
+             WHERE order_id = $3
+             RETURNING *`,
+            [prepMin, packMin, order_id]
+        );
+
+        await client.query(
+            `INSERT INTO shop_order_status_logs (order_id, from_status, to_status, actor_account_id, actor_role, note)
+             VALUES ($1, 'PENDING', 'PREPARING', $2, 'MERCHANT', $3)`,
+            [order_id, merchant_account_id, `ร้านรับออเดอร์แล้ว คิวที่ #${order.queue_number} (เวลาทำ ${prepMin} นาที / แพ็ค ${packMin} นาที)`]
+        );
+
+        await client.query('COMMIT');
+        return res.json({ success: true, order: updRes.rows[0] });
+    } catch (err) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ success: false, message: err.message });
+    } finally {
+        client.release();
+    }
+});
+
+// 3. ร้านค้ากด "ไม่รับออเดอร์" → ระบุเหตุผล + คืนเงินจาก locked_balance กลับเข้ากระเป๋าลูกค้าทันที
+app.post('/api/merchant/orders/:order_id/reject', async (req, res) => {
+    const { order_id } = req.params;
+    const { merchant_account_id, reject_reason } = req.body;
+
+    if (!reject_reason || !reject_reason.trim()) {
+        return res.status(400).json({ success: false, message: 'กรุณาระบุเหตุผลที่ไม่รับออเดอร์' });
+    }
+
+    const client = await pgPool.connect();
+    try {
+        await client.query('BEGIN');
+
+        const ordRes = await client.query(
+            `SELECT o.*, s.owner_account_id, s.shop_name
+             FROM shop_orders o
+             JOIN shops s ON o.shop_id = s.shop_id
+             WHERE o.order_id = $1 FOR UPDATE`,
+            [order_id]
+        );
+        if (ordRes.rowCount === 0) throw new Error('ไม่พบคำสั่งซื้อ');
+        const order = ordRes.rows[0];
+        if (String(order.owner_account_id) !== String(merchant_account_id)) {
+            throw new Error('คุณไม่มีสิทธิ์จัดการออเดอร์นี้');
+        }
+        if (order.status !== 'PENDING') {
+            throw new Error('ไม่สามารถปฏิเสธออเดอร์ในสถานะนี้ได้');
+        }
+
+        // คืนเงินให้ลูกค้าอัตโนมัติ
+        const wRes = await client.query(
+            `SELECT wallet_id, balance, COALESCE(locked_balance, 0) AS locked_balance
+             FROM wallets
+             WHERE account_id = $1 AND (status IS NULL OR status = 'ACTIVE')
+             ORDER BY CASE WHEN owner_type IN ('PERSONAL', 'USER', 'CITIZEN') THEN 0 ELSE 1 END, created_at ASC
+             LIMIT 1 FOR UPDATE`,
+            [order.buyer_account_id]
+        );
+
+        if (wRes.rowCount > 0) {
+            const wallet = wRes.rows[0];
+            const refundAmount = Number(order.total_amount);
+            const balBefore = Number(wallet.balance);
+            const balAfter = Number((balBefore + refundAmount).toFixed(2));
+            const newLocked = Math.max(0, Number((Number(wallet.locked_balance) - refundAmount).toFixed(2)));
+
+            await client.query(
+                `UPDATE wallets SET balance = $1, locked_balance = $2, updated_at = NOW() WHERE wallet_id = $3`,
+                [balAfter, newLocked, wallet.wallet_id]
+            );
+
+            await client.query(
+                `INSERT INTO wallet_transactions (
+                    wallet_id, account_id, tx_ref, tx_type, direction,
+                    amount, balance_before, balance_after,
+                    reference_type, reference_id, counterparty_name,
+                    description, note, status, created_by
+                ) VALUES (
+                    $1, $2, $3, 'SHOP_ESCROW_REFUND', 'IN',
+                    $4, $5, $6,
+                    'SHOP_ORDER', $7, $8,
+                    $9, $10, 'COMPLETED', $11
+                )`,
+                [
+                    wallet.wallet_id,
+                    String(order.buyer_account_id),
+                    `REJ-${order.order_no}`,
+                    refundAmount,
+                    balBefore,
+                    balAfter,
+                    String(order.order_id),
+                    order.shop_name,
+                    `คืนเงินอัตโนมัติ (ร้านไม่รับออเดอร์ #${order.order_no})`,
+                    reject_reason.trim(),
+                    merchant_account_id
+                ]
+            );
+        }
+
+        const updRes = await client.query(
+            `UPDATE shop_orders
+             SET status = 'REJECTED', escrow_status = 'REFUNDED', reject_reason = $1, updated_at = NOW()
+             WHERE order_id = $2
+             RETURNING *`,
+            [reject_reason.trim(), order_id]
+        );
+
+        await client.query(
+            `INSERT INTO shop_order_status_logs (order_id, from_status, to_status, actor_account_id, actor_role, note)
+             VALUES ($1, 'PENDING', 'REJECTED', $2, 'MERCHANT', $3)`,
+            [order_id, merchant_account_id, `ร้านไม่รับออเดอร์: ${reject_reason.trim()} (คืนเงินลูกค้าแล้ว)`]
+        );
+
+        await client.query('COMMIT');
+        return res.json({ success: true, order: updRes.rows[0] });
+    } catch (err) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ success: false, message: err.message });
+    } finally {
+        client.release();
+    }
+});
+
+// 4. ร้านค้าเตรียม/แพ็คเสร็จ + แนบรูปก่อน-หลังแพ็ค → ส่งเข้ากระดานรับงานไรเดอร์ (READY_FOR_PICKUP)
+app.post('/api/merchant/orders/:order_id/ready', async (req, res) => {
+    const { order_id } = req.params;
+    const { merchant_account_id, before_pack_url, after_pack_url } = req.body;
+
+    const client = await pgPool.connect();
+    try {
+        await client.query('BEGIN');
+
+        const ordRes = await client.query(
+            `SELECT o.*, s.owner_account_id
+             FROM shop_orders o
+             JOIN shops s ON o.shop_id = s.shop_id
+             WHERE o.order_id = $1 FOR UPDATE`,
+            [order_id]
+        );
+        if (ordRes.rowCount === 0) throw new Error('ไม่พบคำสั่งซื้อ');
+        const order = ordRes.rows[0];
+        if (String(order.owner_account_id) !== String(merchant_account_id)) {
+            throw new Error('คุณไม่มีสิทธิ์จัดการออเดอร์นี้');
+        }
+        if (order.fulfillment_type === 'DELIVERY' && (!before_pack_url || !after_pack_url)) {
+            throw new Error('ออเดอร์จัดส่งต้องแนบรูปก่อนแพ็คและหลังแพ็คให้ครบก่อนส่งเข้ากระดานรับงาน');
+        }
+
+        if (before_pack_url) {
+            await client.query(
+                `INSERT INTO shop_order_evidences (order_id, evidence_type, uploaded_by_account_id, uploader_role, image_url, caption)
+                 VALUES ($1, 'BEFORE_PACK', $2, 'MERCHANT', $3, 'ภาพสินค้าก่อนแพ็ค')`,
+                [order_id, merchant_account_id, before_pack_url]
+            );
+        }
+        if (after_pack_url) {
+            await client.query(
+                `INSERT INTO shop_order_evidences (order_id, evidence_type, uploaded_by_account_id, uploader_role, image_url, caption)
+                 VALUES ($1, 'AFTER_PACK', $2, 'MERCHANT', $3, 'ภาพสินค้าหลังแพ็คพร้อมส่ง')`,
+                [order_id, merchant_account_id, after_pack_url]
+            );
+        }
+
+        // ตรวจว่าแพ็คเสร็จเกินเวลา SLA หรือไม่
+        if (order.pack_deadline_at && new Date() > new Date(order.pack_deadline_at)) {
+            const overdueSec = Math.floor((Date.now() - new Date(order.pack_deadline_at).getTime()) / 1000);
+            await client.query(
+                `INSERT INTO shop_order_sla_reports (order_id, stage, responsible_role, responsible_account_id, deadline_at, actual_at, overdue_seconds)
+                 VALUES ($1, 'PACK', 'MERCHANT', $2, $3, NOW(), $4)`,
+                [order_id, merchant_account_id, order.pack_deadline_at, overdueSec]
+            );
+        }
+
+        const updRes = await client.query(
+            `UPDATE shop_orders
+             SET status = 'READY_FOR_PICKUP',
+                 packed_at = NOW(),
+                 updated_at = NOW()
+             WHERE order_id = $1
+             RETURNING *`,
+            [order_id]
+        );
+
+        await client.query(
+            `INSERT INTO shop_order_status_logs (order_id, from_status, to_status, actor_account_id, actor_role, note)
+             VALUES ($1, $2, 'READY_FOR_PICKUP', $3, 'MERCHANT', 'เตรียม/แพ็คสินค้าเสร็จสิ้น ส่งเข้ากระดานรับงานแล้ว')`,
+            [order_id, order.status, merchant_account_id]
+        );
+
+        await client.query('COMMIT');
+        return res.json({ success: true, order: updRes.rows[0] });
+    } catch (err) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ success: false, message: err.message });
+    } finally {
+        client.release();
+    }
+});
+
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
 });
