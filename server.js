@@ -16764,7 +16764,7 @@ app.patch('/api/admin/shops/:shop_id/status', async (req, res) => {
 // 📊 [Super Admin] รายงานวิเคราะห์ร้านค้า: ยอดขายรายวัน/เดือน/ปี + ยกเลิก + สินค้าออนไลน์/ออฟไลน์ + พื้นที่
 // ============================================================================
 async function detectProductTable() {
-    const candidates = ['shop_products', 'products', 'shop_items', 'shop_menus'];
+    const candidates = ['shop_menu_items', 'shop_products', 'products', 'shop_items', 'shop_menus'];
     for (const tbl of candidates) {
         const chk = await pgPool.query(`SELECT to_regclass($1) AS t`, [`public.${tbl}`]);
         if (chk.rows[0]?.t) return tbl;
@@ -16781,7 +16781,7 @@ app.get('/api/admin/shops/analytics-overview', async (req, res) => {
 
         const shopTypeMap = {};
         try {
-            const stRes = await pgPool.query(`SELECT * FROM shop_types`);
+            const stRes = await pgPool.query(`SELECT * FROM master_shop_types`);
             (stRes.rows || []).forEach((t) => {
                 const id = String(t.shop_type_id || t.id || t.type_id || '');
                 const name = t.name_th || t.type_name || t.shop_type_name || t.name || '';
