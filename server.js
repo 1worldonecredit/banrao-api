@@ -16262,6 +16262,314 @@ app.get('/api/shops/my-orders', async (req, res) => {
     }
 });
 
+
+
+// ============================================================================
+// 🏦 ระบบกระเป๋าเงินกองกลางและรายได้แพลตฟอร์ม (Super Admin System Treasury)
+// ============================================================================
+
+/**
+ * ฟังก์ชันกลางสำหรับบันทึกเงินเข้า-ออกกระเป๋าเงินระบบ (เรียกใช้ภายใน Transaction client)
+ * @param {object} client - PostgreSQL transaction client (pgPool.connect())
+ * @param {object} opts
+ */
+async function recordSystemWalletTx(client, {
+    walletCode,
+    direction, // 'CREDIT' (เข้า) | 'DEBIT' (ออก)
+    category,  // 'ESCROW_HOLD' | 'ESCROW_REFUND' | 'ESCROW_RELEASE' | 'GP_FEE' | 'SYSTEM_FEE' | 'RIDER_FEE' | 'ADS_REVENUE' | 'PARKGATE_SALE' | 'SHOP_REG' | 'RIDER_REG' | 'TREASURY_WITHDRAW'
+    amount,
+    txRef,
+    referenceType = null,
+    referenceId = null,
+    orderNo = null,
+    counterpartyAccountId = null,
+    counterpartyName = null,
+    description = '',
+    metadata = {},
+    createdBy = 'SYSTEM'
+}) {
+    const numAmount = Number(Number(amount || 0).toFixed(2));
+    if (numAmount <= 0) return null;
+
+    // ป้องกันการบันทึกซ้ำจาก txRef เดียวกัน (Idempotency)
+    const dupRes = await client.query(
+        `SELECT sys_tx_id FROM sys_wallet_transactions WHERE tx_ref = $1 LIMIT 1`,
+        [txRef]
+    );
+    if (dupRes.rowCount > 0) return dupRes.rows[0];
+
+    const wRes = await client.query(
+        `SELECT * FROM sys_wallets WHERE wallet_code = $1 FOR UPDATE`,
+        [walletCode]
+    );
+    if (wRes.rowCount === 0) {
+        throw new Error(`ไม่พบกระเป๋าเงินระบบรหัส: ${walletCode}`);
+    }
+
+    const w = wRes.rows[0];
+    const balBefore = Number(w.balance);
+    const balAfter = direction === 'CREDIT'
+        ? Number((balBefore + numAmount).toFixed(2))
+        : Number((balBefore - numAmount).toFixed(2));
+
+    if (direction === 'DEBIT' && balAfter < 0) {
+        throw new Error(`ยอดเงินในกระเป๋าระบบ ${walletCode} ไม่เพียงพอ (คงเหลือ ${balBefore})`);
+    }
+
+    await client.query(
+        `UPDATE sys_wallets
+         SET balance = $1,
+             total_in = total_in + $2,
+             total_out = total_out + $3,
+             updated_at = NOW()
+         WHERE sys_wallet_id = $4`,
+        [
+            balAfter,
+            direction === 'CREDIT' ? numAmount : 0,
+            direction === 'DEBIT' ? numAmount : 0,
+            w.sys_wallet_id
+        ]
+    );
+
+    const txRes = await client.query(
+        `INSERT INTO sys_wallet_transactions (
+            sys_wallet_id, wallet_code, tx_ref, direction, category,
+            amount, balance_before, balance_after,
+            reference_type, reference_id, order_no,
+            counterparty_account_id, counterparty_name,
+            description, metadata, created_by
+        ) VALUES (
+            $1, $2, $3, $4, $5,
+            $6, $7, $8,
+            $9, $10, $11,
+            $12, $13,
+            $14, $15, $16
+        ) RETURNING *`,
+        [
+            w.sys_wallet_id,
+            walletCode,
+            txRef,
+            direction,
+            category,
+            numAmount,
+            balBefore,
+            balAfter,
+            referenceType,
+            referenceId ? String(referenceId) : null,
+            orderNo,
+            counterpartyAccountId ? String(counterpartyAccountId) : null,
+            counterpartyName,
+            description,
+            JSON.stringify(metadata || {}),
+            createdBy ? String(createdBy) : 'SYSTEM'
+        ]
+    );
+
+    return txRes.rows[0];
+}
+
+// 1. [Super Admin] ดูภาพรวมกระเป๋าเงินระบบทั้งหมด + ตรวจกระทบยอด Escrow อัตโนมัติ + สรุปรายได้แยกหมวด
+app.get('/api/admin/system-wallets/summary', async (req, res) => {
+    const { start_date, end_date } = req.query;
+    try {
+        // ดึงกระเป๋าเงินระบบทั้ง 8 ใบ
+        const walletsRes = await pgPool.query(
+            `SELECT * FROM sys_wallets ORDER BY
+                CASE WHEN wallet_group = 'ESCROW' THEN 0 ELSE 1 END,
+                wallet_code ASC`
+        );
+        const wallets = walletsRes.rows;
+        const escrowWallet = wallets.find((w) => w.wallet_code === 'SYS_ESCROW_POOL') || null;
+        const revenueWallets = wallets.filter((w) => w.wallet_group === 'REVENUE');
+
+        // ตรวจกระทบยอดจริงจากออเดอร์ที่ยัง HELD อยู่ (Audit Cross-check)
+        const activeEscrowRes = await pgPool.query(
+            `SELECT
+                COUNT(*)::int AS held_orders_count,
+                COALESCE(SUM(total_amount), 0) AS held_orders_sum
+             FROM shop_orders
+             WHERE escrow_status = 'HELD'`
+        );
+        const actualHeldSum = Number(activeEscrowRes.rows[0]?.held_orders_sum || 0);
+        const escrowLedgerBal = Number(escrowWallet?.balance || 0);
+        const escrowDiff = Number((escrowLedgerBal - actualHeldSum).toFixed(2));
+
+        // สรุปยอดเข้า-ออกตามช่วงเวลา (ค่าเริ่มต้น = วันนี้เวลาไทย)
+        const dateFilterClause = start_date && end_date
+            ? `AND (created_at AT TIME ZONE 'Asia/Bangkok')::date BETWEEN $1::date AND $2::date`
+            : `AND (created_at AT TIME ZONE 'Asia/Bangkok')::date = (NOW() AT TIME ZONE 'Asia/Bangkok')::date`;
+        const dateParams = start_date && end_date ? [start_date, end_date] : [];
+
+        const periodRes = await pgPool.query(
+            `SELECT
+                wallet_code,
+                category,
+                direction,
+                COUNT(*)::int AS tx_count,
+                COALESCE(SUM(amount), 0) AS total_amount
+             FROM sys_wallet_transactions
+             WHERE 1=1 ${dateFilterClause}
+             GROUP BY wallet_code, category, direction
+             ORDER BY wallet_code ASC`,
+            dateParams
+        );
+
+        // สรุปรวมรายได้ทุกหมวดสะสม
+        const totalRevenueBalance = Number(
+            revenueWallets.reduce((sum, w) => sum + Number(w.balance || 0), 0).toFixed(2)
+        );
+        const totalRevenueAllTime = Number(
+            revenueWallets.reduce((sum, w) => sum + Number(w.total_in || 0), 0).toFixed(2)
+        );
+
+        return res.json({
+            success: true,
+            overview: {
+                escrow_balance: escrowLedgerBal,
+                actual_held_orders_count: activeEscrowRes.rows[0]?.held_orders_count || 0,
+                actual_held_orders_sum: actualHeldSum,
+                escrow_reconcile_diff: escrowDiff, // ถ้า = 0 แปลว่าบัญชีตรงเป๊ะ 100%
+                total_revenue_balance: totalRevenueBalance,
+                total_revenue_all_time: totalRevenueAllTime
+            },
+            escrow_wallet: escrowWallet,
+            revenue_wallets: revenueWallets,
+            period_breakdown: periodRes.rows
+        });
+    } catch (err) {
+        console.error('[SYS_WALLET] GET /summary error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 2. [Super Admin] ดึงประวัติเดินบัญชีระบบ (กรองตามกระเป๋า / หมวดรายได้ / วันที่ / ค้นหา)
+app.get('/api/admin/system-wallets/transactions', async (req, res) => {
+    const {
+        wallet_code,
+        category,
+        direction,
+        start_date,
+        end_date,
+        search,
+        limit = 50,
+        offset = 0
+    } = req.query;
+
+    try {
+        const conds = [];
+        const params = [];
+
+        if (wallet_code) {
+            params.push(wallet_code);
+            conds.push(`t.wallet_code = $${params.length}`);
+        }
+        if (category) {
+            params.push(category);
+            conds.push(`t.category = $${params.length}`);
+        }
+        if (direction) {
+            params.push(direction);
+            conds.push(`t.direction = $${params.length}`);
+        }
+        if (start_date) {
+            params.push(start_date);
+            conds.push(`(t.created_at AT TIME ZONE 'Asia/Bangkok')::date >= $${params.length}::date`);
+        }
+        if (end_date) {
+            params.push(end_date);
+            conds.push(`(t.created_at AT TIME ZONE 'Asia/Bangkok')::date <= $${params.length}::date`);
+        }
+        if (search && search.trim()) {
+            params.push(`%${search.trim()}%`);
+            conds.push(
+                `(t.tx_ref ILIKE $${params.length} OR t.order_no ILIKE $${params.length} OR t.counterparty_name ILIKE $${params.length} OR t.description ILIKE $${params.length})`
+            );
+        }
+
+        const whereSql = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
+        const safeLimit = Math.min(200, Math.max(1, parseInt(limit, 10) || 50));
+        const safeOffset = Math.max(0, parseInt(offset, 10) || 0);
+
+        const countRes = await pgPool.query(
+            `SELECT COUNT(*)::int AS total FROM sys_wallet_transactions t ${whereSql}`,
+            params
+        );
+
+        params.push(safeLimit, safeOffset);
+        const listRes = await pgPool.query(
+            `SELECT t.*, w.wallet_name, w.wallet_group
+             FROM sys_wallet_transactions t
+             JOIN sys_wallets w ON t.sys_wallet_id = w.sys_wallet_id
+             ${whereSql}
+             ORDER BY t.created_at DESC
+             LIMIT $${params.length - 1} OFFSET $${params.length}`,
+            params
+        );
+
+        return res.json({
+            success: true,
+            total: countRes.rows[0]?.total || 0,
+            transactions: listRes.rows
+        });
+    } catch (err) {
+        console.error('[SYS_WALLET] GET /transactions error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 3. [Super Admin] บันทึกรายได้เข้ากระเป๋าระบบ (ค่าโฆษณา / ขาย Parkgate / ลงทะเบียนร้าน / ลงทะเบียนไรเดอร์)
+//    หรือเบิกถอนรายได้บริษัท (ห้ามเบิกจาก SYS_ESCROW_POOL โดยเด็ดขาด)
+app.post('/api/admin/system-wallets/record', async (req, res) => {
+    const {
+        wallet_code,
+        direction, // 'CREDIT' | 'DEBIT'
+        category,
+        amount,
+        reference_type,
+        reference_id,
+        counterparty_account_id,
+        counterparty_name,
+        description,
+        admin_account_id
+    } = req.body;
+
+    if (!wallet_code || !['CREDIT', 'DEBIT'].includes(direction) || Number(amount) <= 0) {
+        return res.status(400).json({ success: false, message: 'ข้อมูลไม่ครบถ้วนหรือจำนวนเงินไม่ถูกต้อง' });
+    }
+    if (wallet_code === 'SYS_ESCROW_POOL') {
+        return res.status(403).json({
+            success: false,
+            message: 'ห้ามปรับยอดหรือเบิกถอนจากกองกลาง Escrow โดยตรง ต้องทำผ่านระบบออเดอร์เท่านั้น'
+        });
+    }
+
+    const client = await pgPool.connect();
+    try {
+        await client.query('BEGIN');
+        const txRef = `SYS-${wallet_code.replace('SYS_', '')}-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+        const tx = await recordSystemWalletTx(client, {
+            walletCode: wallet_code,
+            direction,
+            category: category || (direction === 'DEBIT' ? 'TREASURY_WITHDRAW' : 'MANUAL_REVENUE'),
+            amount: Number(amount),
+            txRef,
+            referenceType: reference_type || 'ADMIN_ENTRY',
+            referenceId: reference_id || txRef,
+            counterpartyAccountId: counterparty_account_id,
+            counterpartyName: counterparty_name || 'Super Admin',
+            description: description || (direction === 'DEBIT' ? 'เบิกถอนรายได้แพลตฟอร์ม' : 'บันทึกรายได้เข้าระบบ'),
+            createdBy: admin_account_id || 'SUPER_ADMIN'
+        });
+        await client.query('COMMIT');
+        return res.json({ success: true, transaction: tx });
+    } catch (err) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({ success: false, message: err.message });
+    } finally {
+        client.release();
+    }
+});
+
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
 });
