@@ -16742,13 +16742,15 @@ app.patch('/api/admin/shops/:shop_id/status', async (req, res) => {
     }
 
     try {
-        const updRes = await pgPool.query(
-            `UPDATE shops
-             SET status = $1, updated_at = NOW()
-             WHERE shop_id::text = $2::text
-             RETURNING *`,
-            [String(status).toUpperCase(), String(shop_id)]
-        );
+       const updRes = await pgPool.query(
+    `UPDATE shops
+     SET status = $1,
+         approved_at = CASE WHEN $1 = 'APPROVED' THEN COALESCE(approved_at, NOW()) ELSE approved_at END,
+         updated_at = NOW()
+     WHERE shop_id::text = $2::text
+     RETURNING *`,
+    [String(status).toUpperCase(), String(shop_id)]
+);
         if (updRes.rowCount === 0) {
             return res.status(404).json({ success: false, message: 'ไม่พบร้านค้าที่ระบุ' });
         }
