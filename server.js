@@ -15765,6 +15765,25 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
             ]
         );
 
+
+        // 9.5) บันทึกเงินพักกลางเข้ากระเป๋าเงินระบบ (SYS_ESCROW_POOL)
+        await recordSystemWalletTx(client, {
+            walletCode: 'SYS_ESCROW_POOL',
+            direction: 'CREDIT',
+            category: 'ESCROW_HOLD',
+            amount: totalAmount,
+            txRef: `SYS-ESC-IN-${orderNo}`,
+            referenceType: 'SHOP_ORDER',
+            referenceId: order.order_id,
+            orderNo,
+            counterpartyAccountId: buyer_account_id,
+            counterpartyName: order.buyer_name,
+            description: `รับเงินพักกลางออเดอร์ #${orderNo} ร้าน ${shop.shop_name}`,
+            metadata: { shop_id: shop.shop_id, shop_name: shop.shop_name },
+            createdBy: buyer_account_id
+        });
+
+        
         // 10) บันทึกประวัติสถานะเริ่มต้น
         await client.query(
             `INSERT INTO shop_order_status_logs (order_id, from_status, to_status, actor_account_id, actor_role, note)
@@ -15833,6 +15852,23 @@ app.post('/api/shops/orders/:order_id/cancel', async (req, res) => {
             `UPDATE wallets SET balance = $1, locked_balance = $2, updated_at = NOW() WHERE wallet_id = $3`,
             [balAfter, newLocked, wallet.wallet_id]
         );
+
+        // ตัดเงินออกจากกองกลางระบบ (SYS_ESCROW_POOL) เพื่อคืนลูกค้า
+        await recordSystemWalletTx(client, {
+            walletCode: 'SYS_ESCROW_POOL',
+            direction: 'DEBIT',
+            category: 'ESCROW_REFUND',
+            amount: refundAmount,
+            txRef: `SYS-ESC-REF-${order.order_no}`,
+            referenceType: 'SHOP_ORDER',
+            referenceId: order.order_id,
+            orderNo: order.order_no,
+            counterpartyAccountId: buyer_account_id,
+            counterpartyName: order.buyer_name,
+            description: `คืนเงินพักกลาง (ลูกค้ายกเลิกออเดอร์ #${order.order_no})`,
+            metadata: { reason },
+            createdBy: buyer_account_id
+        });
 
         await client.query(
             `UPDATE shop_orders
@@ -16076,6 +16112,23 @@ app.post('/api/merchant/orders/:order_id/reject', async (req, res) => {
                 [balAfter, newLocked, wallet.wallet_id]
             );
 
+            // ตัดเงินออกจากกองกลางระบบ (SYS_ESCROW_POOL) คืนลูกค้ากรณีร้านไม่รับ
+            await recordSystemWalletTx(client, {
+                walletCode: 'SYS_ESCROW_POOL',
+                direction: 'DEBIT',
+                category: 'ESCROW_REFUND',
+                amount: refundAmount,
+                txRef: `SYS-ESC-REJ-${order.order_no}`,
+                referenceType: 'SHOP_ORDER',
+                referenceId: order.order_id,
+                orderNo: order.order_no,
+                counterpartyAccountId: order.buyer_account_id,
+                counterpartyName: order.buyer_name,
+                description: `คืนเงินพักกลาง (ร้านไม่รับออเดอร์ #${order.order_no}: ${reject_reason.trim()})`,
+                metadata: { shop_name: order.shop_name, reject_reason: reject_reason.trim() },
+                createdBy: merchant_account_id
+            });
+
             await client.query(
                 `INSERT INTO wallet_transactions (
                     wallet_id, account_id, tx_ref, tx_type, direction,
@@ -16098,7 +16151,7 @@ app.post('/api/merchant/orders/:order_id/reject', async (req, res) => {
                     String(order.order_id),
                     order.shop_name,
                     `คืนเงินอัตโนมัติ (ร้านไม่รับออเดอร์ #${order.order_no})`,
-                    reject_reason.trim(),
+                    `คืนเงินอัตโนมัติ ร้านไม่รับออเดอร์ #${order.order_no} (${reject_reason.trim()})`,
                     merchant_account_id
                 ]
             );
