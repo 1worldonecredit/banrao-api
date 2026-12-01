@@ -15948,7 +15948,6 @@ app.get('/api/merchant/shops/:shop_id/orders', async (req, res) => {
         return res.status(500).json({ success: false, message: err.message });
     }
 });
-
 // 2. ร้านค้ากด "รับออเดอร์" → ส่งเข้าครัว/คลัง + เริ่มนับถอยหลังเวลาทำ/แพ็ค
 app.post('/api/merchant/orders/:order_id/accept', async (req, res) => {
     const { order_id } = req.params;
@@ -15991,10 +15990,10 @@ app.post('/api/merchant/orders/:order_id/accept', async (req, res) => {
             `UPDATE shop_orders
              SET status = 'PREPARING',
                  accepted_at = NOW(),
-                 prep_minutes = $1,
-                 pack_minutes = $2,
-                 prep_deadline_at = NOW() + ($1 || ' minutes')::interval,
-                 pack_deadline_at = NOW() + (($1 + $2) || ' minutes')::interval,
+                 prep_minutes = $1::int,
+                 pack_minutes = $2::int,
+                 prep_deadline_at = NOW() + ($1::int * INTERVAL '1 minute'),
+                 pack_deadline_at = NOW() + (($1::int + $2::int) * INTERVAL '1 minute'),
                  updated_at = NOW()
              WHERE order_id = $3
              RETURNING *`,
