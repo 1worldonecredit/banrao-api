@@ -16724,39 +16724,63 @@ app.patch('/api/admin/shops/:shop_id/status', async (req, res) => {
 // ============================================================================
 // 📊 [Super Admin] รายงานวิเคราะห์ร้านค้า: ยอดขายรายวัน/เดือน/ปี + ยกเลิก + สินค้าออนไลน์/ออฟไลน์ + พื้นที่
 // ============================================================================
+async function detectProductTable() {
+    const candidates = ['shop_products', 'products', 'shop_items', 'shop_menus'];
+    for (const tbl of candidates) {
+        const chk = await pgPool.query(`SELECT to_regclass($1) AS t`, [`public.${tbl}`]);
+        if (chk.rows[0]?.t) return tbl;
+    }
+    return null;
+}
 
 app.get('/api/admin/shops/analytics-overview', async (req, res) => {
-    const { period = 'daily', start_date, end_date } = req.query; // 'daily' | 'monthly' | 'yearly'
+    const { period = 'daily', start_date, end_date } = req.query;
     try {
-        // 1) ดึงร้านค้าทั้งหมดครบทุกคอลัมน์
+        // 1) ดึงร้านค้าทั้งหมด + แนบชื่อประเภทร้านจาก shop_types (ถ้ามี)
         const shopsRes = await pgPool.query(`SELECT * FROM shops ORDER BY created_at DESC`);
         const shops = shopsRes.rows || [];
 
-        // 2) นับจำนวนสินค้า ออนไลน์ / ไม่ออนไลน์ ของแต่ละร้าน (รองรับตาราง shop_products)
-        const productStatsMap = {};
+        const shopTypeMap = {};
         try {
-            const pRes = await pgPool.query(`SELECT * FROM shop_products`);
-            (pRes.rows || []).forEach((p) => {
-                const sid = String(p.shop_id || '');
-                if (!sid) return;
-                if (!productStatsMap[sid]) {
-                    productStatsMap[sid] = { total: 0, online: 0, offline: 0 };
-                }
-                const isOnline =
-                    p.is_available !== false &&
-                    p.is_active !== false &&
-                    String(p.status || 'ACTIVE').toUpperCase() !== 'INACTIVE' &&
-                    String(p.status || 'ACTIVE').toUpperCase() !== 'OFFLINE';
-
-                productStatsMap[sid].total += 1;
-                if (isOnline) productStatsMap[sid].online += 1;
-                else productStatsMap[sid].offline += 1;
+            const stRes = await pgPool.query(`SELECT * FROM shop_types`);
+            (stRes.rows || []).forEach((t) => {
+                const id = String(t.shop_type_id || t.id || t.type_id || '');
+                const name = t.name_th || t.type_name || t.shop_type_name || t.name || '';
+                if (id && name) shopTypeMap[id] = name;
             });
-        } catch (prodErr) {
-            console.warn('[ADMIN_SHOPS] shop_products query skipped:', prodErr.message);
+        } catch {
+            // ข้ามถ้าไม่มีตาราง shop_types
         }
 
-        // 3) ดึงออเดอร์ทั้งหมดในช่วงเวลาที่เลือก เพื่อสรุปยอดขาย & การยกเลิก (ร้าน vs ลูกค้า)
+        // 2) นับจำนวนสินค้า ออนไลน์ / ไม่ออนไลน์ ของแต่ละร้าน
+        const productStatsMap = {};
+        const prodTable = await detectProductTable();
+        if (prodTable) {
+            try {
+                const pRes = await pgPool.query(`SELECT * FROM ${prodTable}`);
+                (pRes.rows || []).forEach((p) => {
+                    const sid = String(p.shop_id || '');
+                    if (!sid) return;
+                    if (!productStatsMap[sid]) {
+                        productStatsMap[sid] = { total: 0, online: 0, offline: 0 };
+                    }
+                    const stUpper = String(p.status || 'ACTIVE').toUpperCase();
+                    const isOnline =
+                        p.is_available !== false &&
+                        p.is_active !== false &&
+                        p.is_online !== false &&
+                        !['INACTIVE', 'OFFLINE', 'HIDDEN', 'DRAFT', 'DELETED'].includes(stUpper);
+
+                    productStatsMap[sid].total += 1;
+                    if (isOnline) productStatsMap[sid].online += 1;
+                    else productStatsMap[sid].offline += 1;
+                });
+            } catch (prodErr) {
+                console.warn(`[ADMIN_SHOPS] ${prodTable} query error:`, prodErr.message);
+            }
+        }
+
+        // 3) ดึงออเดอร์ทั้งหมดในช่วงเวลาที่เลือก
         const orderConds = [];
         const orderParams = [];
         if (start_date) {
@@ -16773,9 +16797,7 @@ app.get('/api/admin/shops/analytics-overview', async (req, res) => {
         try {
             const ordRes = await pgPool.query(
                 `SELECT order_id, shop_id, status, total_amount, created_at
-                 FROM shop_orders
-                 ${whereOrder}
-                 ORDER BY created_at DESC`,
+                 FROM shop_orders ${whereOrder} ORDER BY created_at DESC`,
                 orderParams
             );
             orders = ordRes.rows || [];
@@ -16783,7 +16805,6 @@ app.get('/api/admin/shops/analytics-overview', async (req, res) => {
             console.warn('[ADMIN_SHOPS] shop_orders query skipped:', ordErr.message);
         }
 
-        // จัดกลุ่มยอดขายและยอดยกเลิกตามช่วงเวลา (รายวัน / รายเดือน / รายปี) และตามร้านค้า
         const periodMap = {};
         const shopOrderMap = {};
         const salesSummary = {
@@ -16806,16 +16827,11 @@ app.get('/api/admin/shops/analytics-overview', async (req, res) => {
             const isCompleted = ['COMPLETED', 'DELIVERED'].includes(st);
             const isValidSale = !isCustCancel && !isShopReject;
 
-            // แปลงวันที่เป็นเวลาไทย YYYY-MM-DD
-            const bkkDate = new Date(o.created_at).toLocaleDateString('en-CA', {
-                timeZone: 'Asia/Bangkok'
-            });
+            const bkkDate = new Date(o.created_at).toLocaleDateString('en-CA', { timeZone: 'Asia/Bangkok' });
             const pKey =
-                period === 'yearly'
-                    ? bkkDate.slice(0, 4)
-                    : period === 'monthly'
-                    ? bkkDate.slice(0, 7)
-                    : bkkDate;
+                period === 'yearly' ? bkkDate.slice(0, 4)
+                : period === 'monthly' ? bkkDate.slice(0, 7)
+                : bkkDate;
 
             if (!periodMap[pKey]) {
                 periodMap[pKey] = {
@@ -16871,20 +16887,30 @@ app.get('/api/admin/shops/analytics-overview', async (req, res) => {
             }
         });
 
-        // แนบสถิติสินค้า + สถิติยอดขายเข้ากับร้านค้าแต่ละร้าน
         const enrichedShops = shops.map((s) => {
             const sid = String(s.shop_id);
-            const pStat = productStatsMap[sid] || { total: 0, online: 0, offline: 0 };
-            const oStat = shopOrderMap[sid] || {
-                total_orders: 0,
-                gross_sales: 0,
-                cancelled_by_customer_count: 0,
-                rejected_by_shop_count: 0
-            };
+            const resolvedTypeName =
+                s.shop_type_name ||
+                shopTypeMap[String(s.shop_type_id || '')] ||
+                s.shop_type ||
+                s.category ||
+                'ร้านค้าประเภทอื่นๆ';
+
+            const normLat = s.latitude ?? s.lat ?? s.shop_lat ?? null;
+            const normLng = s.longitude ?? s.lng ?? s.shop_lng ?? null;
+
             return {
                 ...s,
-                product_stats: pStat,
-                order_stats: oStat
+                latitude: normLat,
+                longitude: normLng,
+                shop_type_name: resolvedTypeName,
+                product_stats: productStatsMap[sid] || { total: 0, online: 0, offline: 0 },
+                order_stats: shopOrderMap[sid] || {
+                    total_orders: 0,
+                    gross_sales: 0,
+                    cancelled_by_customer_count: 0,
+                    rejected_by_shop_count: 0
+                }
             };
         });
 
@@ -16895,6 +16921,7 @@ app.get('/api/admin/shops/analytics-overview', async (req, res) => {
         return res.json({
             success: true,
             period,
+            detected_product_table: prodTable,
             sales_summary: salesSummary,
             sales_by_period: salesByPeriod,
             shops: enrichedShops
@@ -16909,8 +16936,12 @@ app.get('/api/admin/shops/analytics-overview', async (req, res) => {
 app.get('/api/admin/shops/:shop_id/products-report', async (req, res) => {
     const { shop_id } = req.params;
     try {
+        const prodTable = await detectProductTable();
+        if (!prodTable) {
+            return res.json({ success: true, total: 0, online_count: 0, offline_count: 0, online: [], offline: [] });
+        }
         const resProd = await pgPool.query(
-            `SELECT * FROM shop_products WHERE shop_id::text = $1::text ORDER BY created_at DESC`,
+            `SELECT * FROM ${prodTable} WHERE shop_id::text = $1::text ORDER BY created_at DESC`,
             [String(shop_id)]
         );
         const rows = resProd.rows || [];
@@ -16918,11 +16949,12 @@ app.get('/api/admin/shops/:shop_id/products-report', async (req, res) => {
         const offline = [];
 
         rows.forEach((p) => {
+            const stUpper = String(p.status || 'ACTIVE').toUpperCase();
             const isOnline =
                 p.is_available !== false &&
                 p.is_active !== false &&
-                String(p.status || 'ACTIVE').toUpperCase() !== 'INACTIVE' &&
-                String(p.status || 'ACTIVE').toUpperCase() !== 'OFFLINE';
+                p.is_online !== false &&
+                !['INACTIVE', 'OFFLINE', 'HIDDEN', 'DRAFT', 'DELETED'].includes(stUpper);
 
             const item = { ...p, _is_online: isOnline };
             if (isOnline) online.push(item);
@@ -16935,8 +16967,7 @@ app.get('/api/admin/shops/:shop_id/products-report', async (req, res) => {
             online_count: online.length,
             offline_count: offline.length,
             online,
-            offline,
-            all: [...online, ...offline]
+            offline
         });
     } catch (err) {
         console.error('[ADMIN_SHOPS] GET /products-report error:', err);
