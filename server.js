@@ -16720,6 +16720,231 @@ app.patch('/api/admin/shops/:shop_id/status', async (req, res) => {
     }
 });
 
+
+// ============================================================================
+// 📊 [Super Admin] รายงานวิเคราะห์ร้านค้า: ยอดขายรายวัน/เดือน/ปี + ยกเลิก + สินค้าออนไลน์/ออฟไลน์ + พื้นที่
+// ============================================================================
+
+app.get('/api/admin/shops/analytics-overview', async (req, res) => {
+    const { period = 'daily', start_date, end_date } = req.query; // 'daily' | 'monthly' | 'yearly'
+    try {
+        // 1) ดึงร้านค้าทั้งหมดครบทุกคอลัมน์
+        const shopsRes = await pgPool.query(`SELECT * FROM shops ORDER BY created_at DESC`);
+        const shops = shopsRes.rows || [];
+
+        // 2) นับจำนวนสินค้า ออนไลน์ / ไม่ออนไลน์ ของแต่ละร้าน (รองรับตาราง shop_products)
+        const productStatsMap = {};
+        try {
+            const pRes = await pgPool.query(`SELECT * FROM shop_products`);
+            (pRes.rows || []).forEach((p) => {
+                const sid = String(p.shop_id || '');
+                if (!sid) return;
+                if (!productStatsMap[sid]) {
+                    productStatsMap[sid] = { total: 0, online: 0, offline: 0 };
+                }
+                const isOnline =
+                    p.is_available !== false &&
+                    p.is_active !== false &&
+                    String(p.status || 'ACTIVE').toUpperCase() !== 'INACTIVE' &&
+                    String(p.status || 'ACTIVE').toUpperCase() !== 'OFFLINE';
+
+                productStatsMap[sid].total += 1;
+                if (isOnline) productStatsMap[sid].online += 1;
+                else productStatsMap[sid].offline += 1;
+            });
+        } catch (prodErr) {
+            console.warn('[ADMIN_SHOPS] shop_products query skipped:', prodErr.message);
+        }
+
+        // 3) ดึงออเดอร์ทั้งหมดในช่วงเวลาที่เลือก เพื่อสรุปยอดขาย & การยกเลิก (ร้าน vs ลูกค้า)
+        const orderConds = [];
+        const orderParams = [];
+        if (start_date) {
+            orderParams.push(start_date);
+            orderConds.push(`(created_at AT TIME ZONE 'Asia/Bangkok')::date >= $${orderParams.length}::date`);
+        }
+        if (end_date) {
+            orderParams.push(end_date);
+            orderConds.push(`(created_at AT TIME ZONE 'Asia/Bangkok')::date <= $${orderParams.length}::date`);
+        }
+        const whereOrder = orderConds.length > 0 ? `WHERE ${orderConds.join(' AND ')}` : '';
+
+        let orders = [];
+        try {
+            const ordRes = await pgPool.query(
+                `SELECT order_id, shop_id, status, total_amount, created_at
+                 FROM shop_orders
+                 ${whereOrder}
+                 ORDER BY created_at DESC`,
+                orderParams
+            );
+            orders = ordRes.rows || [];
+        } catch (ordErr) {
+            console.warn('[ADMIN_SHOPS] shop_orders query skipped:', ordErr.message);
+        }
+
+        // จัดกลุ่มยอดขายและยอดยกเลิกตามช่วงเวลา (รายวัน / รายเดือน / รายปี) และตามร้านค้า
+        const periodMap = {};
+        const shopOrderMap = {};
+        const salesSummary = {
+            total_orders: 0,
+            active_orders: 0,
+            completed_orders: 0,
+            gross_sales: 0,
+            completed_sales: 0,
+            cancelled_by_customer_count: 0,
+            cancelled_by_customer_amount: 0,
+            rejected_by_shop_count: 0,
+            rejected_by_shop_amount: 0
+        };
+
+        orders.forEach((o) => {
+            const amt = Number(o.total_amount || 0);
+            const st = String(o.status || '').toUpperCase();
+            const isCustCancel = st === 'CANCELLED';
+            const isShopReject = st === 'REJECTED';
+            const isCompleted = ['COMPLETED', 'DELIVERED'].includes(st);
+            const isValidSale = !isCustCancel && !isShopReject;
+
+            // แปลงวันที่เป็นเวลาไทย YYYY-MM-DD
+            const bkkDate = new Date(o.created_at).toLocaleDateString('en-CA', {
+                timeZone: 'Asia/Bangkok'
+            });
+            const pKey =
+                period === 'yearly'
+                    ? bkkDate.slice(0, 4)
+                    : period === 'monthly'
+                    ? bkkDate.slice(0, 7)
+                    : bkkDate;
+
+            if (!periodMap[pKey]) {
+                periodMap[pKey] = {
+                    period_key: pKey,
+                    total_orders: 0,
+                    valid_orders: 0,
+                    gross_sales: 0,
+                    completed_sales: 0,
+                    cancelled_by_customer_count: 0,
+                    cancelled_by_customer_amount: 0,
+                    rejected_by_shop_count: 0,
+                    rejected_by_shop_amount: 0
+                };
+            }
+
+            const sid = String(o.shop_id || '');
+            if (sid && !shopOrderMap[sid]) {
+                shopOrderMap[sid] = {
+                    total_orders: 0,
+                    gross_sales: 0,
+                    cancelled_by_customer_count: 0,
+                    rejected_by_shop_count: 0
+                };
+            }
+
+            salesSummary.total_orders += 1;
+            periodMap[pKey].total_orders += 1;
+            if (sid) shopOrderMap[sid].total_orders += 1;
+
+            if (isCustCancel) {
+                salesSummary.cancelled_by_customer_count += 1;
+                salesSummary.cancelled_by_customer_amount += amt;
+                periodMap[pKey].cancelled_by_customer_count += 1;
+                periodMap[pKey].cancelled_by_customer_amount += amt;
+                if (sid) shopOrderMap[sid].cancelled_by_customer_count += 1;
+            } else if (isShopReject) {
+                salesSummary.rejected_by_shop_count += 1;
+                salesSummary.rejected_by_shop_amount += amt;
+                periodMap[pKey].rejected_by_shop_count += 1;
+                periodMap[pKey].rejected_by_shop_amount += amt;
+                if (sid) shopOrderMap[sid].rejected_by_shop_count += 1;
+            } else if (isValidSale) {
+                salesSummary.active_orders += 1;
+                salesSummary.gross_sales += amt;
+                periodMap[pKey].valid_orders += 1;
+                periodMap[pKey].gross_sales += amt;
+                if (sid) shopOrderMap[sid].gross_sales += amt;
+                if (isCompleted) {
+                    salesSummary.completed_orders += 1;
+                    salesSummary.completed_sales += amt;
+                    periodMap[pKey].completed_sales += amt;
+                }
+            }
+        });
+
+        // แนบสถิติสินค้า + สถิติยอดขายเข้ากับร้านค้าแต่ละร้าน
+        const enrichedShops = shops.map((s) => {
+            const sid = String(s.shop_id);
+            const pStat = productStatsMap[sid] || { total: 0, online: 0, offline: 0 };
+            const oStat = shopOrderMap[sid] || {
+                total_orders: 0,
+                gross_sales: 0,
+                cancelled_by_customer_count: 0,
+                rejected_by_shop_count: 0
+            };
+            return {
+                ...s,
+                product_stats: pStat,
+                order_stats: oStat
+            };
+        });
+
+        const salesByPeriod = Object.values(periodMap).sort((a, b) =>
+            b.period_key.localeCompare(a.period_key)
+        );
+
+        return res.json({
+            success: true,
+            period,
+            sales_summary: salesSummary,
+            sales_by_period: salesByPeriod,
+            shops: enrichedShops
+        });
+    } catch (err) {
+        console.error('[ADMIN_SHOPS] GET /analytics-overview error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// ดึงรายการสินค้าในร้าน แยกสถานะ ออนไลน์ / ไม่ออนไลน์
+app.get('/api/admin/shops/:shop_id/products-report', async (req, res) => {
+    const { shop_id } = req.params;
+    try {
+        const resProd = await pgPool.query(
+            `SELECT * FROM shop_products WHERE shop_id::text = $1::text ORDER BY created_at DESC`,
+            [String(shop_id)]
+        );
+        const rows = resProd.rows || [];
+        const online = [];
+        const offline = [];
+
+        rows.forEach((p) => {
+            const isOnline =
+                p.is_available !== false &&
+                p.is_active !== false &&
+                String(p.status || 'ACTIVE').toUpperCase() !== 'INACTIVE' &&
+                String(p.status || 'ACTIVE').toUpperCase() !== 'OFFLINE';
+
+            const item = { ...p, _is_online: isOnline };
+            if (isOnline) online.push(item);
+            else offline.push(item);
+        });
+
+        return res.json({
+            success: true,
+            total: rows.length,
+            online_count: online.length,
+            offline_count: offline.length,
+            online,
+            offline,
+            all: [...online, ...offline]
+        });
+    } catch (err) {
+        console.error('[ADMIN_SHOPS] GET /products-report error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
 });
