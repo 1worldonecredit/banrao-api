@@ -15760,7 +15760,7 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
                 String(order.order_id),
                 shop.shop_name,
                 `พักเงินกลางสั่งซื้อสินค้า #${orderNo} (${shop.shop_name})`,
-                buyer_note || '',
+                `ชำระค่าสินค้า #${orderNo} (พักเงินกลาง)${buyer_note ? ` • ${buyer_note}` : ''}`,
                 buyer_account_id
             ]
         );
@@ -15770,6 +15770,7 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
             `INSERT INTO shop_order_status_logs (order_id, from_status, to_status, actor_account_id, actor_role, note)
              VALUES ($1, NULL, 'PENDING', $2, 'BUYER', $3)`,
             [order.order_id, buyer_account_id, `ลูกค้าสั่งซื้อสินค้า คิวที่ #${queueNumber} พักเงิน ฿${totalAmount}`]
+            
         );
 
         await client.query('COMMIT');
@@ -15788,8 +15789,6 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
         client.release();
     }
 });
-
-
 // 3. ยกเลิกออเดอร์ฝั่งผู้ซื้อ (ได้เฉพาะตอนสถานะ PENDING) พร้อมคืนเงินอัตโนมัติ
 app.post('/api/shops/orders/:order_id/cancel', async (req, res) => {
     const { order_id } = req.params;
@@ -15800,7 +15799,11 @@ app.post('/api/shops/orders/:order_id/cancel', async (req, res) => {
         await client.query('BEGIN');
 
         const ordRes = await client.query(
-            `SELECT * FROM shop_orders WHERE order_id = $1 AND buyer_account_id = $2 FOR UPDATE`,
+            `SELECT o.*, s.shop_name
+             FROM shop_orders o
+             JOIN shops s ON o.shop_id = s.shop_id
+             WHERE o.order_id = $1 AND o.buyer_account_id = $2
+             FOR UPDATE OF o`,
             [order_id, buyer_account_id]
         );
         if (ordRes.rowCount === 0) throw new Error('ไม่พบคำสั่งซื้อ');
@@ -15818,6 +15821,8 @@ app.post('/api/shops/orders/:order_id/cancel', async (req, res) => {
              LIMIT 1 FOR UPDATE`,
             [buyer_account_id]
         );
+        if (wRes.rowCount === 0) throw new Error('ไม่พบกระเป๋าเงินสำหรับคืนยอด');
+
         const wallet = wRes.rows[0];
         const refundAmount = Number(order.total_amount);
         const balBefore = Number(wallet.balance);
@@ -15840,21 +15845,25 @@ app.post('/api/shops/orders/:order_id/cancel', async (req, res) => {
             `INSERT INTO wallet_transactions (
                 wallet_id, account_id, tx_ref, tx_type, direction,
                 amount, balance_before, balance_after,
-                reference_type, reference_id, description, status, created_by
+                reference_type, reference_id, counterparty_name,
+                description, note, status, created_by
             ) VALUES (
                 $1, $2, $3, 'SHOP_ESCROW_REFUND', 'IN',
                 $4, $5, $6,
-                'SHOP_ORDER', $7, $8, 'COMPLETED', $9
+                'SHOP_ORDER', $7, $8,
+                $9, $10, 'COMPLETED', $11
             )`,
             [
                 wallet.wallet_id,
                 String(buyer_account_id),
-                `REF-${order.order_no}`,
+                `REF-${order.order_no}-IN`,
                 refundAmount,
                 balBefore,
                 balAfter,
                 String(order.order_id),
-                `คืนเงินยกเลิกคำสั่งซื้อ #${order.order_no}`,
+                order.shop_name,
+                `คืนเงินอัตโนมัติ ยกเลิกคำสั่งซื้อ #${order.order_no}`,
+                `คืนเงินอัตโนมัติ (ยกเลิกออเดอร์ #${order.order_no})`,
                 buyer_account_id
             ]
         );
