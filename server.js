@@ -9402,6 +9402,102 @@ app.delete('/api/v3/committees/:committeeId', async (req, res) => {
     }
 });
 
+// 6. [Admin] ดึงรายการผังคณะทำงาน (กรองตามหมู่บ้าน หรือดึงทั้งหมดเพื่อจัดการใน Banrao-emp)
+app.get('/api/v3/admin/committees', async (req, res) => {
+    const { village_id, q } = req.query;
+    try {
+        const params = [];
+        const conds = ['c.is_active = true'];
+
+        if (village_id && village_id !== 'ALL') {
+            params.push(String(village_id));
+            conds.push(`c.village_id::text = $${params.length}`);
+        }
+        if (q && String(q).trim()) {
+            params.push(`%${String(q).trim()}%`);
+            conds.push(`(c.committee_name ILIKE $${params.length} OR COALESCE(v.village_name, '') ILIKE $${params.length})`);
+        }
+
+        const sql = `
+            SELECT
+                c.committee_id,
+                c.village_id,
+                c.committee_name,
+                c.description,
+                c.committee_type_code,
+                c.is_active,
+                COALESCE(v.village_name, '') AS village_name
+            FROM community_committees c
+            LEFT JOIN villages v ON v.village_id::text = c.village_id::text
+            WHERE ${conds.join(' AND ')}
+            ORDER BY
+                CASE WHEN c.committee_name = 'ผังผู้นำชุมชน' THEN 0 ELSE 1 END,
+                v.village_name ASC NULLS LAST,
+                c.committee_name ASC
+        `;
+        const result = await pgPool.query(sql, params);
+        res.json({ success: true, data: result.rows });
+    } catch (err) {
+        console.error('V3 Admin List Committees Error:', err);
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 7. [Admin] สร้างผังใหม่ให้ "ทุกหมู่บ้านที่เปิดใช้งาน" พร้อมกัน (หรือเฉพาะหมู่บ้านที่ระบุ)
+app.post('/api/v3/admin/committees/bulk', async (req, res) => {
+    const { scope, village_id, committee_name, description, committee_type_code } = req.body;
+    if (!committee_name?.trim()) {
+        return res.status(400).json({ success: false, message: 'กรุณาระบุชื่อผังคณะทำงาน' });
+    }
+
+    const client = await pgPool.connect();
+    try {
+        await client.query('BEGIN');
+        let targetVillages = [];
+
+        if (scope === 'VILLAGE' && isValidUuidV3(village_id)) {
+            targetVillages = [{ village_id }];
+        } else {
+            const vRes = await client.query(`SELECT village_id FROM villages WHERE village_id IS NOT NULL`);
+            targetVillages = vRes.rows;
+        }
+
+        let createdCount = 0;
+        for (const row of targetVillages) {
+            const exists = await client.query(
+                `SELECT 1 FROM community_committees
+                 WHERE village_id = $1::uuid
+                   AND LOWER(TRIM(committee_name)) = LOWER(TRIM($2))
+                   AND is_active = true
+                 LIMIT 1`,
+                [row.village_id, committee_name.trim()]
+            );
+            if (exists.rowCount === 0) {
+                await client.query(
+                    `INSERT INTO community_committees (village_id, committee_name, description, committee_type_code, is_active)
+                     VALUES ($1::uuid, $2, $3, $4, true)`,
+                    [row.village_id, committee_name.trim(), description || '', committee_type_code || 'CUSTOM']
+                );
+                createdCount += 1;
+            }
+        }
+
+        await client.query('COMMIT');
+        res.json({
+            success: true,
+            message: `เพิ่มผัง "${committee_name.trim()}" สำเร็จ ${createdCount} หมู่บ้าน`,
+            created_count: createdCount
+        });
+    } catch (err) {
+        await client.query('ROLLBACK');
+        console.error('V3 Bulk Create Committee Error:', err);
+        res.status(500).json({ success: false, message: err.message });
+    } finally {
+        client.release();
+    }
+});
+
+
 // 6. ดึงรายชื่อบุคคลในผัง (เชื่อมรูปโปรไฟล์จริง + สถานะบัญชีแอป รองรับทั้งข้อมูลเก่าและใหม่ 100%)
 app.get('/api/v3/committees/:committeeId/leaders', async (req, res) => {
     const { committeeId } = req.params;
