@@ -14708,32 +14708,77 @@ app.get('/api/shop/user-context', async (req, res) => {
         return res.status(500).json({ success: false, message: err.message });
     }
 });
-
-// 4. ดึงร้านค้าที่อนุมัติแล้ว ตามพิกัด GPS ปัจจุบันของผู้ใช้ (เปลี่ยนอัตโนมัติเมื่อย้ายพื้นที่)
+// 4. ดึงร้านค้าที่อนุมัติแล้ว (รองรับทั้งโหมด "ใกล้ฉัน", โหมด "ทั้งหมด/แผนที่ภาพรวม", และแสดงร้านของเจ้าของเสมอ)
 app.get('/api/shops/nearby', async (req, res) => {
-    const lat = Number(req.query.lat);
-    const lng = Number(req.query.lng);
-    const radiusKm = Number(req.query.radius_km || 5);
+    const rawLat = req.query.lat;
+    const rawLng = req.query.lng;
+    const lat = Number(rawLat);
+    const lng = Number(rawLng);
+    const hasCoords =
+        rawLat !== undefined && rawLat !== '' &&
+        rawLng !== undefined && rawLng !== '' &&
+        Number.isFinite(lat) && Number.isFinite(lng);
+
+    const rawRadius = String(req.query.radius_km ?? '').trim().toUpperCase();
+    const showAll =
+        String(req.query.show_all || '').toLowerCase() === 'true' ||
+        rawRadius === 'ALL' ||
+        rawRadius === '0' ||
+        !hasCoords;
+
+    const radiusKm = Number.isFinite(Number(rawRadius)) && Number(rawRadius) > 0
+        ? Number(rawRadius)
+        : 5;
+
     const shopTypeId = req.query.shop_type_id && req.query.shop_type_id !== 'ALL'
         ? Number(req.query.shop_type_id)
         : null;
 
-    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
-        return res.status(400).json({ success: false, message: 'กรุณาระบุพิกัด lat และ lng ที่ถูกต้อง' });
-    }
+    const viewerAccountId = req.query.account_id ? String(req.query.account_id) : null;
 
     try {
-        const params = [lat, lng, radiusKm];
+        const params = [];
+
+        let distanceExpr = `NULL::double precision AS distance_km`;
+        if (hasCoords) {
+            params.push(lat);
+            const latIdx = params.length;
+            params.push(lng);
+            const lngIdx = params.length;
+            distanceExpr = `(
+                6371 * acos(
+                    LEAST(1, GREATEST(-1,
+                        cos(radians($${latIdx})) * cos(radians(s.lat)) *
+                        cos(radians(s.lng) - radians($${lngIdx})) +
+                        sin(radians($${latIdx})) * sin(radians(s.lat))
+                    ))
+                )
+            ) AS distance_km`;
+        }
+
         let typeFilter = '';
         if (shopTypeId) {
             params.push(shopTypeId);
-            typeFilter = `AND s.shop_type_id = $4`;
+            typeFilter = `AND s.shop_type_id = $${params.length}`;
+        }
+
+        let whereOuter = '';
+        if (!showAll && hasCoords) {
+            params.push(radiusKm);
+            const radIdx = params.length;
+            if (viewerAccountId) {
+                params.push(viewerAccountId);
+                const viewerIdx = params.length;
+                whereOuter = `WHERE (sub.distance_km <= $${radIdx} OR sub.owner_account_id::text = $${viewerIdx}::text)`;
+            } else {
+                whereOuter = `WHERE sub.distance_km <= $${radIdx}`;
+            }
         }
 
         const result = await pgPool.query(
             `SELECT * FROM (
                 SELECT
-                    s.shop_id, s.shop_name, s.description, s.cover_image_url, s.logo_url,
+                    s.shop_id, s.owner_account_id, s.shop_name, s.description, s.cover_image_url, s.logo_url,
                     s.address, s.lat, s.lng, s.phone, s.operating_hours,
                     s.has_dine_in, s.has_delivery, s.is_paid_boost, s.shop_type_id,
                     t.name_th AS shop_type_name,
@@ -14755,15 +14800,7 @@ app.get('/api/shops/nearby', async (req, res) => {
                         FROM shop_galleries g
                         WHERE g.shop_id = s.shop_id
                     ) AS gallery_urls,
-                    (
-                        6371 * acos(
-                            LEAST(1, GREATEST(-1,
-                                cos(radians($1)) * cos(radians(s.lat)) *
-                                cos(radians(s.lng) - radians($2)) +
-                                sin(radians($1)) * sin(radians(s.lat))
-                            ))
-                        )
-                    ) AS distance_km
+                    ${distanceExpr}
                 FROM shops s
                 LEFT JOIN master_shop_types t ON s.shop_type_id = t.shop_type_id
                 LEFT JOIN user_accounts ua ON s.owner_account_id = ua.account_id
@@ -14773,17 +14810,19 @@ app.get('/api/shops/nearby', async (req, res) => {
                   AND s.lng IS NOT NULL
                   ${typeFilter}
             ) sub
-            WHERE sub.distance_km <= $3
-            ORDER BY sub.is_paid_boost DESC, sub.distance_km ASC
-            LIMIT 50`,
+            ${whereOuter}
+            ORDER BY sub.is_paid_boost DESC, sub.distance_km ASC NULLS LAST, sub.shop_id DESC
+            LIMIT 200`,
             params
         );
+
         return res.json({
             success: true,
-            radius_km: radiusKm,
+            show_all: showAll,
+            radius_km: showAll ? 'ALL' : radiusKm,
             items: result.rows.map((r) => ({
                 ...r,
-                distance_km: Number(Number(r.distance_km).toFixed(2))
+                distance_km: r.distance_km !== null ? Number(Number(r.distance_km).toFixed(2)) : null
             }))
         });
     } catch (err) {
