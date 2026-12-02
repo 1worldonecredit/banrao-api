@@ -9403,6 +9403,47 @@ app.delete('/api/v3/committees/:committeeId', async (req, res) => {
 });
 
 
+// 6. [Admin] ดึงรายการผังคณะทำงาน (กรองตามหมู่บ้าน หรือดึงทั้งหมดเพื่อจัดการใน Banrao-emp)
+app.get('/api/v3/admin/committees', async (req, res) => {
+    const { village_id, q } = req.query;
+    try {
+        const params = [];
+        const conds = ['c.is_active = true'];
+
+        if (village_id && village_id !== 'ALL') {
+            params.push(String(village_id));
+            conds.push(`c.village_id::text = $${params.length}`);
+        }
+        if (q && String(q).trim()) {
+            params.push(`%${String(q).trim()}%`);
+            conds.push(`(c.committee_name ILIKE $${params.length} OR COALESCE(v.village_name, '') ILIKE $${params.length})`);
+        }
+
+        const sql = `
+            SELECT
+                c.committee_id,
+                c.village_id,
+                c.committee_name,
+                c.description,
+                c.committee_type_code,
+                c.is_active,
+                COALESCE(v.village_name, '') AS village_name
+            FROM community_committees c
+            LEFT JOIN villages v ON v.village_id::text = c.village_id::text
+            WHERE ${conds.join(' AND ')}
+            ORDER BY
+                CASE WHEN c.committee_name = 'ผังผู้นำชุมชน' THEN 0 ELSE 1 END,
+                v.village_name ASC NULLS LAST,
+                c.committee_name ASC
+        `;
+        const result = await pgPool.query(sql, params);
+        res.json({ success: true, data: result.rows });
+    } catch (err) {
+        console.error('V3 Admin List Committees Error:', err);
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
 // 7. [Admin] ดึงรายชื่อหมู่บ้าน + พื้นที่ (ต./อ./จ.) + ผังคณะทำงาน (รองรับ 80,000 หมู่บ้าน)
 app.get('/api/v3/admin/villages-committees', async (req, res) => {
     const q = String(req.query.q || '').trim();
