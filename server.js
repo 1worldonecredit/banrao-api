@@ -9401,44 +9401,119 @@ app.delete('/api/v3/committees/:committeeId', async (req, res) => {
         client.release();
     }
 });
+// 7. [Admin] ดึงรายชื่อหมู่บ้านที่ลงทะเบียน + ผังคณะทำงาน (รองรับ 80,000 หมู่บ้าน ค้นหาตามพื้นที่ + แบ่งหน้า)
+app.get('/api/v3/admin/villages-committees', async (req, res) => {
+    const q = String(req.query.q || '').trim();
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(50, Math.max(5, parseInt(req.query.limit, 10) || 20));
+    const offset = (page - 1) * limit;
 
-// 6. [Admin] ดึงรายการผังคณะทำงาน (กรองตามหมู่บ้าน หรือดึงทั้งหมดเพื่อจัดการใน Banrao-emp)
-app.get('/api/v3/admin/committees', async (req, res) => {
-    const { village_id, q } = req.query;
     try {
+        // 1) นับจำนวนหมู่บ้านที่ลงทะเบียนทั้งหมดในระบบ
+        const totalAllRes = await pgPool.query(`SELECT COUNT(*)::int AS total FROM villages`);
+        const totalRegisteredVillages = totalAllRes.rows[0]?.total || 0;
+
+        // 2) เงื่อนไขค้นหา (ค้นหาได้ทั้ง ชื่อหมู่บ้าน, หมู่ที่, ตำบล, อำเภอ, จังหวัด และชื่อผัง)
         const params = [];
-        const conds = ['c.is_active = true'];
-
-        if (village_id && village_id !== 'ALL') {
-            params.push(String(village_id));
-            conds.push(`c.village_id::text = $${params.length}`);
+        let whereSql = '';
+        if (q) {
+            params.push(`%${q}%`);
+            whereSql = `
+                WHERE (
+                    vb.village_name ILIKE $1
+                    OR vb.moo ILIKE $1
+                    OR vb.subdistrict ILIKE $1
+                    OR vb.district ILIKE $1
+                    OR vb.province ILIKE $1
+                    OR EXISTS (
+                        SELECT 1 FROM community_committees cc
+                        WHERE cc.village_id::text = vb.village_id
+                          AND COALESCE(cc.is_active, true) = true
+                          AND cc.committee_name ILIKE $1
+                    )
+                )
+            `;
         }
-        if (q && String(q).trim()) {
-            params.push(`%${String(q).trim()}%`);
-            conds.push(`(c.committee_name ILIKE $${params.length} OR COALESCE(v.village_name, '') ILIKE $${params.length})`);
-        }
 
-        const sql = `
-            SELECT
-                c.committee_id,
-                c.village_id,
-                c.committee_name,
-                c.description,
-                c.committee_type_code,
-                c.is_active,
-                COALESCE(v.village_name, '') AS village_name
-            FROM community_committees c
-            LEFT JOIN villages v ON v.village_id::text = c.village_id::text
-            WHERE ${conds.join(' AND ')}
-            ORDER BY
-                CASE WHEN c.committee_name = 'ผังผู้นำชุมชน' THEN 0 ELSE 1 END,
-                v.village_name ASC NULLS LAST,
-                c.committee_name ASC
+        const baseCte = `
+            WITH village_base AS (
+                SELECT
+                    v.village_id::text AS village_id,
+                    COALESCE(v.village_name, '') AS village_name,
+                    COALESCE(to_jsonb(v)->>'moo', to_jsonb(v)->>'village_no', '') AS moo,
+                    COALESCE(to_jsonb(v)->>'subdistrict', to_jsonb(v)->>'sub_district', to_jsonb(v)->>'tambon', to_jsonb(v)->>'subdistrict_name', '') AS subdistrict,
+                    COALESCE(to_jsonb(v)->>'district', to_jsonb(v)->>'amphoe', to_jsonb(v)->>'district_name', '') AS district,
+                    COALESCE(to_jsonb(v)->>'province', to_jsonb(v)->>'changwat', to_jsonb(v)->>'province_name', '') AS province
+                FROM villages v
+            )
         `;
-        const result = await pgPool.query(sql, params);
-        res.json({ success: true, data: result.rows });
+
+        // 3) นับจำนวนที่ตรงกับคำค้นหา
+        const matchedRes = await pgPool.query(
+            `${baseCte} SELECT COUNT(*)::int AS total FROM village_base vb ${whereSql}`,
+            params
+        );
+        const totalMatched = matchedRes.rows[0]?.total || 0;
+
+        // 4) ดึงเฉพาะ 20 หมู่บ้านของหน้าปัจจุบัน พร้อมรายการผังและจำนวนคนในแต่ละผัง
+        const limitIdx = params.length + 1;
+        const offsetIdx = params.length + 2;
+        const rowsRes = await pgPool.query(
+            `
+            ${baseCte},
+            paged_villages AS (
+                SELECT vb.*
+                FROM village_base vb
+                ${whereSql}
+                ORDER BY vb.province ASC, vb.district ASC, vb.subdistrict ASC, vb.village_name ASC
+                LIMIT $${limitIdx} OFFSET $${offsetIdx}
+            )
+            SELECT
+                pv.*,
+                COALESCE(c_agg.committee_count, 0)::int AS committee_count,
+                COALESCE(c_agg.committees, '[]'::json) AS committees
+            FROM paged_villages pv
+            LEFT JOIN LATERAL (
+                SELECT
+                    COUNT(*)::int AS committee_count,
+                    json_agg(
+                        json_build_object(
+                            'committee_id', cc.committee_id,
+                            'village_id', cc.village_id,
+                            'committee_name', cc.committee_name,
+                            'committee_type_code', COALESCE(cc.committee_type_code, 'CUSTOM'),
+                            'description', COALESCE(cc.description, ''),
+                            'active_count', COALESCE(up_cnt.active_count, 0)
+                        )
+                        ORDER BY
+                            CASE WHEN cc.committee_name IN ('ผังผู้นำชุมชน', 'ผู้ใหญ่บ้าน') THEN 0 ELSE 1 END,
+                            cc.committee_id ASC
+                    ) AS committees
+                FROM community_committees cc
+                LEFT JOIN (
+                    SELECT committee_id, COUNT(*)::int AS active_count
+                    FROM user_positions
+                    WHERE status = 'ACTIVE' AND is_active = true
+                    GROUP BY committee_id
+                ) up_cnt ON up_cnt.committee_id = cc.committee_id
+                WHERE cc.village_id::text = pv.village_id
+                  AND COALESCE(cc.is_active, true) = true
+            ) c_agg ON true
+            `,
+            [...params, limit, offset]
+        );
+
+        res.json({
+            success: true,
+            total_registered_villages: totalRegisteredVillages,
+            total_matched: totalMatched,
+            page,
+            limit,
+            total_pages: Math.max(1, Math.ceil(totalMatched / limit)),
+            data: rowsRes.rows,
+        });
     } catch (err) {
-        console.error('V3 Admin List Committees Error:', err);
+        console.error('V3 Admin Villages-Committees Error:', err);
         res.status(500).json({ success: false, message: err.message });
     }
 });
