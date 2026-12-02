@@ -17258,6 +17258,48 @@ app.get('/api/admin/shops/:shop_id/products-report', async (req, res) => {
 });
 
 
+// 8. [Admin] ดึงสถานะการลงทะเบียนของทุกหมู่บ้านในตำบลที่เลือก
+app.get('/api/v3/admin/tambon-status/:tambonId', async (req, res) => {
+    const tambonId = parseInt(req.params.tambonId, 10);
+    if (!tambonId) {
+        return res.status(400).json({ success: false, message: 'กรุณาระบุ tambon_id' });
+    }
+    try {
+        const result = await pgPool.query(`
+            SELECT
+                v.village_id::text AS village_id,
+                COALESCE(v.village_no, '') AS village_no,
+                COALESCE(v.village_name, '') AS village_name,
+                v.registered_at,
+                (
+                    v.headman_account_id IS NOT NULL
+                    OR v.registered_at IS NOT NULL
+                    OR v.is_approved_by_admin = true
+                ) AS is_registered
+            FROM villages v
+            WHERE v.tambon_id = $1
+            ORDER BY
+                (v.headman_account_id IS NOT NULL OR v.registered_at IS NOT NULL OR v.is_approved_by_admin = true) DESC,
+                NULLIF(regexp_replace(COALESCE(v.village_no, ''), '[^0-9]', '', 'g'), '')::int ASC NULLS LAST,
+                v.village_name ASC
+        `, [tambonId]);
+
+        const rows = result.rows || [];
+        const registeredCount = rows.filter((r) => r.is_registered).length;
+
+        res.json({
+            success: true,
+            total_villages: rows.length,
+            registered_count: registeredCount,
+            unregistered_count: rows.length - registeredCount,
+            data: rows,
+        });
+    } catch (err) {
+        console.error('V3 Admin Tambon Status Error:', err);
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
 });
