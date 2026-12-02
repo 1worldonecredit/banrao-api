@@ -17300,6 +17300,64 @@ app.get('/api/v3/admin/tambon-status/:tambonId', async (req, res) => {
     }
 });
 
+
+// 9. [Admin] ดึงตัวเลือกพื้นที่ (จังหวัด / อำเภอ / ตำบล) สำหรับตัวกรองติดตามรายตำบล
+app.get('/api/v3/admin/areas/provinces', async (req, res) => {
+    try {
+        const result = await pgPool.query(`
+            SELECT DISTINCT p.province_id, p.province_name_th
+            FROM sys_provinces p
+            INNER JOIN sys_amphures a ON a.province_id = p.province_id
+            INNER JOIN sys_tambons t ON t.amphure_id = a.amphure_id
+            INNER JOIN villages v ON v.tambon_id = t.tambon_id
+            ORDER BY p.province_name_th ASC
+        `);
+        res.json({ success: true, data: result.rows });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+app.get('/api/v3/admin/areas/amphures/:provinceId', async (req, res) => {
+    try {
+        const result = await pgPool.query(`
+            SELECT DISTINCT a.amphure_id, a.amphure_name_th
+            FROM sys_amphures a
+            INNER JOIN sys_tambons t ON t.amphure_id = a.amphure_id
+            INNER JOIN villages v ON v.tambon_id = t.tambon_id
+            WHERE a.province_id = $1
+            ORDER BY a.amphure_name_th ASC
+        `, [req.params.provinceId]);
+        res.json({ success: true, data: result.rows });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+app.get('/api/v3/admin/areas/tambons/:amphureId', async (req, res) => {
+    try {
+        const result = await pgPool.query(`
+            SELECT
+                t.tambon_id,
+                t.tambon_name_th,
+                COUNT(v.village_id)::int AS total_villages,
+                COUNT(v.village_id) FILTER (
+                    WHERE v.headman_account_id IS NOT NULL
+                       OR v.registered_at IS NOT NULL
+                       OR v.is_approved_by_admin = true
+                )::int AS registered_villages
+            FROM sys_tambons t
+            INNER JOIN villages v ON v.tambon_id = t.tambon_id
+            WHERE t.amphure_id = $1
+            GROUP BY t.tambon_id, t.tambon_name_th
+            ORDER BY t.tambon_name_th ASC
+        `, [req.params.amphureId]);
+        res.json({ success: true, data: result.rows });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
 });
