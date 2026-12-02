@@ -9401,71 +9401,99 @@ app.delete('/api/v3/committees/:committeeId', async (req, res) => {
         client.release();
     }
 });
-// 7. [Admin] ดึงรายชื่อหมู่บ้านที่ลงทะเบียน + ผังคณะทำงาน (รองรับ 80,000 หมู่บ้าน ค้นหาตามพื้นที่ + แบ่งหน้า)
+
+
+// 7. [Admin] ดึงรายชื่อหมู่บ้าน + พื้นที่ (ต./อ./จ.) + ผังคณะทำงาน (รองรับ 80,000 หมู่บ้าน)
 app.get('/api/v3/admin/villages-committees', async (req, res) => {
     const q = String(req.query.q || '').trim();
+    const onlyRegistered = req.query.only_registered !== 'false'; // ค่าเริ่มต้น: แสดงเฉพาะหมู่บ้านที่ลงทะเบียนแล้ว
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
     const limit = Math.min(50, Math.max(5, parseInt(req.query.limit, 10) || 20));
     const offset = (page - 1) * limit;
 
     try {
-        // 1) นับจำนวนหมู่บ้านที่ลงทะเบียนทั้งหมดในระบบ
-        const totalAllRes = await pgPool.query(`SELECT COUNT(*)::int AS total FROM villages`);
-        const totalRegisteredVillages = totalAllRes.rows[0]?.total || 0;
+        // 1) นับยอดหมู่บ้านทั้งหมด และยอดหมู่บ้านที่ลงทะเบียนแล้ว
+        const statsRes = await pgPool.query(`
+            SELECT
+                COUNT(*)::int AS total_all,
+                COUNT(*) FILTER (
+                    WHERE headman_account_id IS NOT NULL
+                       OR registered_at IS NOT NULL
+                       OR is_approved_by_admin = true
+                )::int AS total_registered
+            FROM villages
+        `);
+        const totalAllVillages = statsRes.rows[0]?.total_all || 0;
+        const totalRegisteredVillages = statsRes.rows[0]?.total_registered || 0;
 
-        // 2) เงื่อนไขค้นหา (ค้นหาได้ทั้ง ชื่อหมู่บ้าน, หมู่ที่, ตำบล, อำเภอ, จังหวัด และชื่อผัง)
+        // 2) สร้างเงื่อนไขค้นหาและกรอง
         const params = [];
-        let whereSql = '';
-        if (q) {
-            params.push(`%${q}%`);
-            whereSql = `
-                WHERE (
-                    vb.village_name ILIKE $1
-                    OR vb.moo ILIKE $1
-                    OR vb.subdistrict ILIKE $1
-                    OR vb.district ILIKE $1
-                    OR vb.province ILIKE $1
-                    OR EXISTS (
-                        SELECT 1 FROM community_committees cc
-                        WHERE cc.village_id::text = vb.village_id
-                          AND COALESCE(cc.is_active, true) = true
-                          AND cc.committee_name ILIKE $1
-                    )
-                )
-            `;
+        const conds = [];
+
+        if (onlyRegistered) {
+            conds.push(`(v.headman_account_id IS NOT NULL OR v.registered_at IS NOT NULL OR v.is_approved_by_admin = true)`);
         }
 
-        const baseCte = `
-            WITH village_base AS (
-                SELECT
-                    v.village_id::text AS village_id,
-                    COALESCE(v.village_name, '') AS village_name,
-                    COALESCE(to_jsonb(v)->>'moo', to_jsonb(v)->>'village_no', '') AS moo,
-                    COALESCE(to_jsonb(v)->>'subdistrict', to_jsonb(v)->>'sub_district', to_jsonb(v)->>'tambon', to_jsonb(v)->>'subdistrict_name', '') AS subdistrict,
-                    COALESCE(to_jsonb(v)->>'district', to_jsonb(v)->>'amphoe', to_jsonb(v)->>'district_name', '') AS district,
-                    COALESCE(to_jsonb(v)->>'province', to_jsonb(v)->>'changwat', to_jsonb(v)->>'province_name', '') AS province
-                FROM villages v
-            )
-        `;
+        if (q) {
+            params.push(`%${q}%`);
+            const pIdx = `$${params.length}`;
+            conds.push(`(
+                COALESCE(v.village_name, '') ILIKE ${pIdx}
+                OR COALESCE(v.village_no, '') ILIKE ${pIdx}
+                OR COALESCE(t.tambon_name_th, '') ILIKE ${pIdx}
+                OR COALESCE(a.amphure_name_th, '') ILIKE ${pIdx}
+                OR COALESCE(p.province_name_th, '') ILIKE ${pIdx}
+                OR EXISTS (
+                    SELECT 1 FROM community_committees cc
+                    WHERE cc.village_id = v.village_id
+                      AND COALESCE(cc.is_active, true) = true
+                      AND cc.committee_name ILIKE ${pIdx}
+                )
+            )`);
+        }
 
-        // 3) นับจำนวนที่ตรงกับคำค้นหา
+        const whereSql = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
+
+        // 3) นับจำนวนที่ตรงกับเงื่อนไข
         const matchedRes = await pgPool.query(
-            `${baseCte} SELECT COUNT(*)::int AS total FROM village_base vb ${whereSql}`,
+            `
+            SELECT COUNT(*)::int AS total
+            FROM villages v
+            LEFT JOIN sys_tambons t ON t.tambon_id = v.tambon_id
+            LEFT JOIN sys_amphures a ON a.amphure_id = t.amphure_id
+            LEFT JOIN sys_provinces p ON p.province_id = a.province_id
+            ${whereSql}
+            `,
             params
         );
         const totalMatched = matchedRes.rows[0]?.total || 0;
 
-        // 4) ดึงเฉพาะ 20 หมู่บ้านของหน้าปัจจุบัน พร้อมรายการผังและจำนวนคนในแต่ละผัง
+        // 4) ดึงเฉพาะหน้าปัจจุบัน (ทีละ 20 หมู่บ้าน) พร้อมรายการผัง
         const limitIdx = params.length + 1;
         const offsetIdx = params.length + 2;
+
         const rowsRes = await pgPool.query(
             `
-            ${baseCte},
-            paged_villages AS (
-                SELECT vb.*
-                FROM village_base vb
+            WITH paged_villages AS (
+                SELECT
+                    v.village_id::text AS village_id,
+                    COALESCE(v.village_name, '') AS village_name,
+                    COALESCE(v.village_no, '') AS moo,
+                    COALESCE(t.tambon_name_th, '') AS subdistrict,
+                    COALESCE(a.amphure_name_th, '') AS district,
+                    COALESCE(p.province_name_th, '') AS province,
+                    (v.headman_account_id IS NOT NULL OR v.registered_at IS NOT NULL OR v.is_approved_by_admin = true) AS is_registered
+                FROM villages v
+                LEFT JOIN sys_tambons t ON t.tambon_id = v.tambon_id
+                LEFT JOIN sys_amphures a ON a.amphure_id = t.amphure_id
+                LEFT JOIN sys_provinces p ON p.province_id = a.province_id
                 ${whereSql}
-                ORDER BY vb.province ASC, vb.district ASC, vb.subdistrict ASC, vb.village_name ASC
+                ORDER BY
+                    (v.headman_account_id IS NOT NULL OR v.registered_at IS NOT NULL OR v.is_approved_by_admin = true) DESC,
+                    p.province_name_th ASC NULLS LAST,
+                    a.amphure_name_th ASC NULLS LAST,
+                    t.tambon_name_th ASC NULLS LAST,
+                    v.village_name ASC
                 LIMIT $${limitIdx} OFFSET $${offsetIdx}
             )
             SELECT
@@ -9505,6 +9533,7 @@ app.get('/api/v3/admin/villages-committees', async (req, res) => {
 
         res.json({
             success: true,
+            total_all_villages: totalAllVillages,
             total_registered_villages: totalRegisteredVillages,
             total_matched: totalMatched,
             page,
