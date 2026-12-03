@@ -9243,7 +9243,7 @@ async function verifyVillageHeadmanPin(client, villageId, inputPin) {
     if (pinRes.rows.length > 0) {
         const row = pinRes.rows[0];
         if (row.pin_hash && row.pin_hash === hashHeadmanPin(villageId, cleanPin)) return true;
-        if (!row.pin_hash && row.pin_code && row.pin_code !== 'HASHED' && row.pin_code === cleanPin) return true;
+        if (row.pin_code && row.pin_code !== 'HASHED' && String(row.pin_code).trim() === cleanPin) return true;
         return false;
     }
 
@@ -10026,7 +10026,6 @@ app.get('/api/v3/headman-pin/:villageId', async (req, res) => {
         res.status(500).json({ success: false, message: err.message });
     }
 });
-
 // 11. ตั้ง / เปลี่ยนรหัส PIN อนุมัติของผู้ใหญ่บ้าน (6 หลัก เก็บแบบ Hash ใน sys_approval_pins)
 app.post('/api/v3/headman-pin/:villageId/setup', async (req, res) => {
     const { villageId } = req.params;
@@ -10064,6 +10063,8 @@ app.post('/api/v3/headman-pin/:villageId/setup', async (req, res) => {
             LIMIT 1
         `, [villageId]);
 
+        const cleanNewPin = String(new_pin).trim();
+
         if (existingRes.rows.length > 0) {
             const okOld = await verifyVillageHeadmanPin(client, villageId, old_pin);
             if (!okOld) {
@@ -10074,12 +10075,12 @@ app.post('/api/v3/headman-pin/:villageId/setup', async (req, res) => {
                 UPDATE sys_approval_pins
                 SET pin_hash = $1, pin_code = 'HASHED', account_id = $2::uuid, updated_at = CURRENT_TIMESTAMP
                 WHERE pin_id = $3
-            `, [hashHeadmanPin(villageId, new_pin), account_id, existingRes.rows[0].pin_id]);
+            `, [hashHeadmanPin(villageId, cleanNewPin), account_id, existingRes.rows[0].pin_id]);
         } else {
             await client.query(`
                 INSERT INTO sys_approval_pins (account_id, village_id, scope_level, pin_purpose, pin_code, pin_hash, is_active)
                 VALUES ($1::uuid, $2::uuid, 'VILLAGE', 'HEADMAN_APPROVAL', 'HASHED', $3, true)
-            `, [account_id, villageId, hashHeadmanPin(villageId, new_pin)]);
+            `, [account_id, villageId, hashHeadmanPin(villageId, cleanNewPin)]);
         }
 
         // หาก villages.headman_account_id ยังว่าง ให้ผูกเป็นผู้ใหญ่บ้านคนนี้ด้วย
