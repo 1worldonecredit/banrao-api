@@ -17359,6 +17359,236 @@ app.get('/api/v3/admin/areas/tambons/:amphureId', async (req, res) => {
     }
 });
 
+
+// =========================================================================
+// 💧 ระบบคำขอใช้น้ำประปาใหม่ & เปลี่ยนมิเตอร์เสียหาย
+// =========================================================================
+
+// 1. เช็กสิทธิ์การแสดงเมนู "คำขอใช้น้ำประปาหมู่บ้าน" + ดึงข้อมูลครบชุดของประชาชน
+app.get('/api/water/request-eligibility', async (req, res) => {
+    const { account_id, village_id } = req.query;
+    if (!account_id || !village_id) {
+        return res.status(400).json({ success: false, message: 'ข้อมูลไม่ครบถ้วน' });
+    }
+    try {
+        // 1) เช็กว่าหมู่บ้านนี้มีคณะกรรมการประปาหรือยัง
+        const commRes = await pgPool.query(`
+            SELECT 1 FROM village_committee_members
+            WHERE village_id = $1::uuid AND is_active = true
+              AND (committee_type ILIKE '%WATER%' OR position_name ILIKE '%ประปา%')
+            LIMIT 1
+        `, [village_id]);
+        const hasWaterCommittee = commRes.rows.length > 0;
+
+        // 2) เช็กว่าผู้ใช้คนนี้เป็นเจ้าของมิเตอร์น้ำอยู่แล้วหรือไม่
+        const meterRes = await pgPool.query(`
+            SELECT water_user_id, meter_no FROM water_users
+            WHERE village_id = $1::uuid AND account_id = $2::uuid
+              AND COALESCE(status, 'ACTIVE') != 'INACTIVE'
+            LIMIT 1
+        `, [village_id, account_id]);
+        const alreadyHasMeter = meterRes.rows.length > 0;
+
+        // 3) ดึงคำขอล่าสุด (ถ้ามี)
+        const reqRes = await pgPool.query(`
+            SELECT * FROM water_service_requests
+            WHERE village_id = $1::uuid AND account_id = $2::uuid
+              AND request_type = 'NEW_METER'
+            ORDER BY created_at DESC LIMIT 1
+        `, [village_id, account_id]);
+        const latestRequest = reqRes.rows[0] || null;
+        const isInstalled = latestRequest?.status === 'INSTALLED';
+
+        // แสดงเมนูเฉพาะ: มีคณะกรรมการประปา + ยังไม่มีมิเตอร์ + ยังไม่เคยติดตั้งเสร็จ
+        const canShowMenu = hasWaterCommittee && !alreadyHasMeter && !isInstalled;
+
+        // 4) ดึงข้อมูลผู้ขอครบทุกอย่าง (รูป, ชื่อ, บ้านเลขที่, พิกัดดาวเทียม, เลขบัตร ปชช.)
+        const profileRes = await pgPool.query(`
+            SELECT
+                ua.account_id, ua.username_phone,
+                cm.member_id, cm.first_name, cm.last_name, cm.nickname,
+                cm.citizen_id, cm.house_no, cm.latitude, cm.longitude,
+                cpm.profile_image,
+                v.village_no, v.village_name,
+                v.sub_district, v.district, v.province
+            FROM user_accounts ua
+            LEFT JOIN citizen_members cm ON cm.account_id = ua.account_id
+            LEFT JOIN citizen_profiles_media cpm ON cpm.account_id = ua.account_id
+            LEFT JOIN villages v ON v.village_id = $2::uuid
+            WHERE ua.account_id = $1::uuid
+            LIMIT 1
+        `, [account_id, village_id]);
+
+        res.json({
+            success: true,
+            can_show_menu: canShowMenu,
+            has_water_committee: hasWaterCommittee,
+            already_has_meter: alreadyHasMeter,
+            latest_request: latestRequest,
+            profile: profileRes.rows[0] || null
+        });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 2. ประชาชนกดส่งคำขอใช้น้ำใหม่ (หรือขอเปลี่ยนมิเตอร์เสียหาย)
+app.post('/api/water/requests', async (req, res) => {
+    const { village_id, account_id, member_id, request_type = 'NEW_METER', house_no, latitude, longitude, note } = req.body;
+    try {
+        const result = await pgPool.query(`
+            INSERT INTO water_service_requests
+                (village_id, account_id, member_id, request_type, status, house_no, latitude, longitude, note)
+            VALUES ($1::uuid, $2::uuid, $3, $4, 'PENDING_QUOTE', $5, $6, $7, $8)
+            RETURNING *
+        `, [village_id, account_id, member_id || null, request_type, house_no, latitude || null, longitude || null, note || null]);
+
+        res.json({ success: true, message: 'ส่งคำขอเรียบร้อยแล้ว รอคณะกรรมการประปาตอบกลับ', data: result.rows[0] });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 3. คณะกรรมการประปา: ดึงรายการคำขอทั้งหมด (สำหรับปุ่มลอยในหน้า /water-users)
+app.get('/api/water/requests/village/:villageId', async (req, res) => {
+    const { villageId } = req.params;
+    try {
+        const result = await pgPool.query(`
+            SELECT r.*, cm.first_name, cm.last_name, ua.username_phone, cpm.profile_image
+            FROM water_service_requests r
+            LEFT JOIN user_accounts ua ON ua.account_id = r.account_id
+            LEFT JOIN citizen_members cm ON cm.account_id = r.account_id
+            LEFT JOIN citizen_profiles_media cpm ON cpm.account_id = r.account_id
+            WHERE r.village_id = $1::uuid AND r.status != 'INSTALLED' AND r.status != 'CANCELLED'
+            ORDER BY r.created_at DESC
+        `, [villageId]);
+
+        const newMeterCount = result.rows.filter(r => r.request_type === 'NEW_METER').length;
+        const damagedCount = result.rows.filter(r => r.request_type === 'REPLACE_DAMAGED').length;
+
+        res.json({
+            success: true,
+            counts: { new_meter: newMeterCount, replace_damaged: damagedCount, total: result.rows.length },
+            data: result.rows
+        });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 4. คณะกรรมการประปา: ตอบกลับแจ้งค่าติดตั้งมิเตอร์ (ไม่รวมเดินท่อภายใน) + กำหนดวันติดตั้ง
+app.put('/api/water/requests/:requestId/quote', async (req, res) => {
+    const { requestId } = req.params;
+    const { quoted_fee, install_date, committee_note, quoted_by } = req.body;
+    try {
+        const result = await pgPool.query(`
+            UPDATE water_service_requests
+            SET quoted_fee = $1, install_date = $2, committee_note = $3,
+                quoted_by = $4::uuid, quoted_at = NOW(), status = 'QUOTED', updated_at = NOW()
+            WHERE request_id = $5::uuid
+            RETURNING *
+        `, [Number(quoted_fee), install_date, committee_note || '', quoted_by, requestId]);
+
+        res.json({ success: true, message: 'ส่งใบแจ้งค่าติดตั้งให้ผู้ขอเรียบร้อยแล้ว', data: result.rows[0] });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 5. ประชาชน: เลือกชำระเงิน (ตัด Wallet + ยืนยัน PIN + ออกสลิป หรือ จ่ายเงินสดหน้างาน)
+app.post('/api/water/requests/:requestId/pay', async (req, res) => {
+    const { requestId } = req.params;
+    const { account_id, payment_method, pin } = req.body; // 'WALLET' | 'CASH_ON_SITE'
+
+    const client = await pgPool.connect();
+    try {
+        await client.query('BEGIN');
+        const reqRes = await client.query(`SELECT * FROM water_service_requests WHERE request_id = $1::uuid FOR UPDATE`, [requestId]);
+        const reqRow = reqRes.rows[0];
+        if (!reqRow) throw new Error('ไม่พบคำขอนี้');
+
+        const slipNo = `WTR-${Date.now().toString().slice(-8)}`;
+
+        if (payment_method === 'WALLET') {
+            // ตรวจ PIN 6 หลักด้วยฟังก์ชันเดิมของคุณ
+            const pinCheck = await verifyUserPin(client, account_id, pin);
+            if (!pinCheck.ok) {
+                await client.query('ROLLBACK');
+                return res.status(403).json({ success: false, message: `รหัส PIN ไม่ถูกต้อง: ${pinCheck.message}` });
+            }
+
+            // ตัดยอด Wallet ของผู้ขอ
+            const walletRes = await client.query(`
+                UPDATE wallets SET balance = balance - $1, updated_at = NOW()
+                WHERE account_id = $2::uuid AND owner_type = 'PERSONAL' AND balance >= $1
+                RETURNING wallet_id, balance
+            `, [reqRow.quoted_fee, account_id]);
+
+            if (walletRes.rows.length === 0) {
+                await client.query('ROLLBACK');
+                return res.status(400).json({ success: false, message: 'ยอดเงินในกระเป๋าไม่เพียงพอ' });
+            }
+
+            await client.query(`
+                UPDATE water_service_requests
+                SET payment_method = 'WALLET', payment_status = 'PAID', paid_at = NOW(),
+                    slip_no = $1, status = 'PAID_WALLET', updated_at = NOW()
+                WHERE request_id = $2::uuid
+            `, [slipNo, requestId]);
+        } else {
+            // เลือกจ่ายเงินสดหน้างาน
+            await client.query(`
+                UPDATE water_service_requests
+                SET payment_method = 'CASH_ON_SITE', payment_status = 'UNPAID',
+                    slip_no = $1, status = 'PAY_ON_SITE', updated_at = NOW()
+                WHERE request_id = $2::uuid
+            `, [slipNo, requestId]);
+        }
+
+        await client.query('COMMIT');
+        res.json({ success: true, slip_no: slipNo, message: payment_method === 'WALLET' ? 'ชำระเงินผ่าน Wallet สำเร็จ' : 'ยืนยันการชำระเงินสดหน้างานแล้ว' });
+    } catch (err) {
+        await client.query('ROLLBACK');
+        res.status(500).json({ success: false, message: err.message });
+    } finally {
+        client.release();
+    }
+});
+
+// 6. คณะกรรมการประปา: ยืนยันติดตั้งเสร็จ -> เพิ่มเข้าทะเบียนผู้ใช้น้ำ + ซ่อนเมนูคำขอถาวร
+app.post('/api/water/requests/:requestId/complete', async (req, res) => {
+    const { requestId } = req.params;
+    const { meter_no, installed_by } = req.body;
+    const client = await pgPool.connect();
+    try {
+        await client.query('BEGIN');
+        const r = await client.query(`
+            UPDATE water_service_requests
+            SET status = 'INSTALLED', payment_status = 'PAID', meter_no = $1,
+                installed_by = $2::uuid, installed_at = NOW(), updated_at = NOW()
+            WHERE request_id = $3::uuid
+            RETURNING *
+        `, [meter_no, installed_by, requestId]);
+
+        const row = r.rows[0];
+        if (row && row.request_type === 'NEW_METER') {
+            // เพิ่มผู้ใช้น้ำเข้าตาราง water_users อัตโนมัติ
+            await client.query(`
+                INSERT INTO water_users (village_id, account_id, house_no, meter_no, latitude, longitude, status)
+                VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, 'ACTIVE')
+            `, [row.village_id, row.account_id, row.house_no, meter_no, row.latitude, row.longitude]);
+        }
+
+        await client.query('COMMIT');
+        res.json({ success: true, message: 'ยืนยันการติดตั้งและเพิ่มเข้าทะเบียนผู้ใช้น้ำเรียบร้อยแล้ว' });
+    } catch (err) {
+        await client.query('ROLLBACK');
+        res.status(500).json({ success: false, message: err.message });
+    } finally {
+        client.release();
+    }
+});
+
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
 });
