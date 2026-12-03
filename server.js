@@ -9283,7 +9283,9 @@ app.get('/api/v3/role-templates', async (req, res) => {
         res.status(500).json({ success: false, message: err.message });
     }
 });
-// 2. ดึงรายชื่อคณะทำงานของหมู่บ้าน (รองรับ UUID 100% + สร้างผังเริ่มต้นอัตโนมัติสำหรับหมู่บ้านใหม่)
+
+
+// 2. ดึงรายชื่อคณะทำงานของหมู่บ้าน (สร้างผังเริ่มต้นอัตโนมัติ: ผังผู้นำชุมชน + คณะกรรมการประปาหมู่บ้าน)
 app.get('/api/v3/committees/:villageId', async (req, res) => {
     const { villageId } = req.params;
     if (!isValidUuidV3(villageId)) {
@@ -9312,13 +9314,33 @@ app.get('/api/v3/committees/:villageId', async (req, res) => {
         };
 
         let result = await fetchCommittees();
+        let inserted = false;
 
-        // ถ้าหมู่บ้านเพิ่งลงทะเบียนใหม่และยังไม่มีผังเลย -> สร้าง "ผังผู้นำชุมชน" ให้อัตโนมัติ
-        if (result.rows.length === 0) {
+        // 1. เช็กว่ามี "ผังผู้นำชุมชน" หรือยัง
+        const hasLeader = result.rows.some(
+            r => r.committee_type_code === 'COMMUNITY_LEADER' || String(r.committee_name || '').includes('ผู้นำชุมชน')
+        );
+        if (!hasLeader) {
             await pgPool.query(`
                 INSERT INTO community_committees (village_id, committee_name, description, committee_type_code, is_active)
                 VALUES ($1::uuid, 'ผังผู้นำชุมชน', 'คณะผู้นำชุมชน ผู้ใหญ่บ้าน และผู้ช่วยผู้ใหญ่บ้าน', 'COMMUNITY_LEADER', true)
             `, [villageId]);
+            inserted = true;
+        }
+
+        // 2. เช็กว่ามี "คณะกรรมการประปาหมู่บ้าน" หรือยัง
+        const hasWater = result.rows.some(
+            r => r.committee_type_code === 'WATER_COMMITTEE' || String(r.committee_name || '').includes('ประปา')
+        );
+        if (!hasWater) {
+            await pgPool.query(`
+                INSERT INTO community_committees (village_id, committee_name, description, committee_type_code, is_active)
+                VALUES ($1::uuid, 'คณะกรรมการประปาหมู่บ้าน', 'คณะกรรมการบริหารจัดการระบบประปาหมู่บ้าน', 'WATER_COMMITTEE', true)
+            `, [villageId]);
+            inserted = true;
+        }
+
+        if (inserted) {
             result = await fetchCommittees();
         }
 
