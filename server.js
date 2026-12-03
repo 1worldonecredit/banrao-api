@@ -9283,32 +9283,44 @@ app.get('/api/v3/role-templates', async (req, res) => {
         res.status(500).json({ success: false, message: err.message });
     }
 });
-
-// 2. ดึงรายชื่อคณะทำงานของหมู่บ้าน (รองรับ UUID 100% + นับจำนวนคนที่รออนุมัติในแต่ละผัง)
+// 2. ดึงรายชื่อคณะทำงานของหมู่บ้าน (รองรับ UUID 100% + สร้างผังเริ่มต้นอัตโนมัติสำหรับหมู่บ้านใหม่)
 app.get('/api/v3/committees/:villageId', async (req, res) => {
     const { villageId } = req.params;
     if (!isValidUuidV3(villageId)) {
         return res.status(400).json({ success: false, message: 'รหัสหมู่บ้านไม่ถูกต้อง' });
     }
     try {
-        const result = await pgPool.query(`
-            SELECT
-                cc.*,
-                COALESCE(cnt.pending_count, 0)::int AS pending_count,
-                COALESCE(cnt.active_count, 0)::int AS active_count
-            FROM community_committees cc
-            LEFT JOIN (
+        const fetchCommittees = async () => {
+            return await pgPool.query(`
                 SELECT
-                    committee_id,
-                    COUNT(*) FILTER (WHERE status = 'PENDING_APPROVAL' AND is_active = true) AS pending_count,
-                    COUNT(*) FILTER (WHERE status = 'ACTIVE' AND is_active = true) AS active_count
-                FROM user_positions
-                GROUP BY committee_id
-            ) cnt ON cnt.committee_id = cc.committee_id
-            WHERE cc.village_id = $1::uuid
-              AND COALESCE(cc.is_active, true) = true
-            ORDER BY cc.committee_id ASC
-        `, [villageId]);
+                    cc.*,
+                    COALESCE(cnt.pending_count, 0)::int AS pending_count,
+                    COALESCE(cnt.active_count, 0)::int AS active_count
+                FROM community_committees cc
+                LEFT JOIN (
+                    SELECT
+                        committee_id,
+                        COUNT(*) FILTER (WHERE status = 'PENDING_APPROVAL' AND is_active = true) AS pending_count,
+                        COUNT(*) FILTER (WHERE status = 'ACTIVE' AND is_active = true) AS active_count
+                    FROM user_positions
+                    GROUP BY committee_id
+                ) cnt ON cnt.committee_id = cc.committee_id
+                WHERE cc.village_id = $1::uuid
+                  AND COALESCE(cc.is_active, true) = true
+                ORDER BY cc.committee_id ASC
+            `, [villageId]);
+        };
+
+        let result = await fetchCommittees();
+
+        // ถ้าหมู่บ้านเพิ่งลงทะเบียนใหม่และยังไม่มีผังเลย -> สร้าง "ผังผู้นำชุมชน" ให้อัตโนมัติ
+        if (result.rows.length === 0) {
+            await pgPool.query(`
+                INSERT INTO community_committees (village_id, committee_name, description, committee_type_code, is_active)
+                VALUES ($1::uuid, 'ผังผู้นำชุมชน', 'คณะผู้นำชุมชน ผู้ใหญ่บ้าน และผู้ช่วยผู้ใหญ่บ้าน', 'COMMUNITY_LEADER', true)
+            `, [villageId]);
+            result = await fetchCommittees();
+        }
 
         res.json({ success: true, data: result.rows });
     } catch (err) {
