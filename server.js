@@ -2480,10 +2480,11 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
 
         if (!ctx.is_super_admin) {
             try {
+               try {
                 const walletRes = await client.query(`
                     SELECT 1 FROM wallets
                     WHERE (account_id::text = $1 OR owner_id::text = $1)
-                      AND COALESCE(UPPER(status), 'ACTIVE') NOT IN ('CLOSED', 'INACTIVE', 'DELETED')
+                      AND UPPER(COALESCE(status, '')) = 'ACTIVE'
                     LIMIT 1
                 `, [String(targetAccountId)]);
                 hasWallet = walletRes.rows.length > 0;
