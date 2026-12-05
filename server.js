@@ -2554,6 +2554,17 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
                 }
             }
 
+            // ผู้ใหญ่บ้านประจำหมู่บ้าน ต้องเห็นเมนูฝั่งผู้นำชุมชน (LEADER) เสมอ
+            const isHeadman = Array.isArray(ctx.role_templates) && ctx.role_templates.includes('ผู้ใหญ่บ้าน');
+            if (isHeadman) {
+                allUserPositions.add('ผู้ใหญ่บ้าน');
+                if (!userPositionsByType.has('LEADER')) {
+                    userPositionsByType.set('LEADER', new Set());
+                }
+                userPositionsByType.get('LEADER').add('ผู้ใหญ่บ้าน');
+                activeCommitteeTypes.add('LEADER');
+            }
+            
             if (ctx.village_modules?.water) {
                 activeCommitteeTypes.add('WATER');
             }
