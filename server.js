@@ -17661,6 +17661,55 @@ app.get('/api/public/search-citizen-by-id-card', async (req, res) => {
     }
 });
 
+// API สร้างเสียงพูดภาษาไทย 100% (สำหรับระบบผู้ช่วยเสียง Jarvis หน้าลงทะเบียน)
+app.get('/api/public/tts', async (req, res) => {
+    const rawText = String(req.query.text || '').trim();
+    if (!rawText) return res.status(400).send('Missing text');
+
+    // แปลงคำภาษาอังกฤษที่พบบ่อยให้เป็นคำอ่านภาษาไทยทั้งหมด
+    const thaiText = rawText
+        .replace(/\bAI\b/gi, 'เอไอ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 600);
+
+    // ตัดข้อความเป็นท่อนละไม่เกิน 170 ตัวอักษร เพื่อไม่ให้เกินลิมิตของ TTS
+    const chunks = [];
+    let current = '';
+    for (const word of thaiText.split(' ')) {
+        if ((current + ' ' + word).trim().length > 170) {
+            if (current.trim()) chunks.push(current.trim());
+            current = word;
+        } else {
+            current = (current + ' ' + word).trim();
+        }
+    }
+    if (current.trim()) chunks.push(current.trim());
+
+    try {
+        const buffers = [];
+        for (const chunk of chunks) {
+            const ttsUrl = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(chunk)}&tl=th&client=tw-ob`;
+            const response = await fetch(ttsUrl, {
+                headers: {
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+                }
+            });
+            if (!response.ok) throw new Error(`TTS HTTP ${response.status}`);
+            const arrayBuffer = await response.arrayBuffer();
+            buffers.push(Buffer.from(arrayBuffer));
+        }
+
+        const mergedAudio = Buffer.concat(buffers);
+        res.setHeader('Content-Type', 'audio/mpeg');
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.send(mergedAudio);
+    } catch (err) {
+        console.error('TTS Error:', err);
+        res.status(500).json({ success: false, message: 'สร้างเสียงไม่สำเร็จ' });
+    }
+});
+
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
 });
