@@ -2474,6 +2474,7 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
 
         // 1. เช็กสถานะจริงแบบเรียลไทม์ (แยก try/catch กันพังทีละตัว + ใช้ ::text ป้องกัน type mismatch)
         let hasWallet = false;
+        let hasShop = false;
         const activeCommitteeTypes = new Set();
         const userPositionsByType = new Map();
         const allUserPositions = new Set();
@@ -2491,7 +2492,21 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
             } catch (e) {
                 console.error('Check wallet error:', e.message);
             }
-
+            try {
+                const shopRes = await client.query(`
+                    SELECT 1 FROM shops s
+                    WHERE (
+                        to_jsonb(s)->>'account_id' = $1
+                        OR to_jsonb(s)->>'owner_id' = $1
+                        OR to_jsonb(s)->>'owner_account_id' = $1
+                    )
+                      AND COALESCE(UPPER(to_jsonb(s)->>'status'), 'ACTIVE') NOT IN ('DELETED', 'REJECTED', 'INACTIVE')
+                    LIMIT 1
+                `, [String(targetAccountId)]);
+                hasShop = shopRes.rows.length > 0;
+            } catch (e) {
+                console.error('Check shop error:', e.message);
+            }
             if (ctx.village_id) {
                 try {
                     const commRes = await client.query(`
@@ -2625,6 +2640,8 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
                     // ทุกคนเห็น (เช่น /profile)
                 } else if (rule === 'HAS_WALLET') {
                     if (!hasWallet) continue;
+                } else if (rule === 'HAS_SHOP') {
+                    if (!hasShop) continue;
                 } else if (rule === 'VILLAGE_COMMITTEE_ACTIVE') {
                     if (reqCommType && !activeCommitteeTypes.has(reqCommType)) continue;
                     if (r.route_path === '/my-water-bills' && !ctx.has_water_meter) continue;
