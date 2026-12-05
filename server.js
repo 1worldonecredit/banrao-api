@@ -2447,6 +2447,8 @@ app.post('/api/login', async (req, res) => {
         client.release();
     }
 });
+
+
 // ==========================================
 // 🌟 API ดึงเมนู Sidebar แบบ Dynamic ตามสิทธิ์จริง + เช็ก Wallet + ผังคณะกรรมการจริงของหมู่บ้าน
 // ==========================================
@@ -2470,65 +2472,74 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
 
         const ctx = secCheck.context;
 
-        // 1. เช็กสถานะจริงแบบเรียลไทม์: เปิด Wallet แล้วหรือยัง + หมู่บ้านเปิดผังอะไรบ้าง + ตำแหน่งในผัง
+        // 1. เช็กสถานะจริงแบบเรียลไทม์ (แยก try/catch กันพังทีละตัว + ใช้ ::text ป้องกัน type mismatch)
         let hasWallet = false;
         const activeCommitteeTypes = new Set();
-        const userPositionsByType = new Map(); // { 'WATER': Set(['คนจดมิเตอร์น้ำ', ...]) }
+        const userPositionsByType = new Map();
         const allUserPositions = new Set();
 
         if (!ctx.is_super_admin) {
-            const [walletRes, commRes, posRes] = await Promise.all([
-                client.query(`
+            try {
+                const walletRes = await client.query(`
                     SELECT 1 FROM wallets
-                    WHERE (account_id = $1::uuid OR owner_id = $1::uuid)
+                    WHERE (account_id::text = $1 OR owner_id::text = $1)
                       AND COALESCE(UPPER(status), 'ACTIVE') NOT IN ('CLOSED', 'INACTIVE', 'DELETED')
                     LIMIT 1
-                `, [targetAccountId]),
-                ctx.village_id
-                    ? client.query(`
+                `, [String(targetAccountId)]);
+                hasWallet = walletRes.rows.length > 0;
+            } catch (e) {
+                console.error('Check wallet error:', e.message);
+            }
+
+            if (ctx.village_id) {
+                try {
+                    const commRes = await client.query(`
                         SELECT DISTINCT UPPER(COALESCE(committee_type_code, '')) AS code
                         FROM community_committees
-                        WHERE village_id = $1::uuid AND is_active = true
-                    `, [ctx.village_id])
-                    : Promise.resolve({ rows: [] }),
-                ctx.village_id
-                    ? client.query(`
+                        WHERE village_id::text = $1 AND is_active = true
+                    `, [String(ctx.village_id)]);
+                    for (const row of commRes.rows) {
+                        if (row.code) activeCommitteeTypes.add(row.code);
+                    }
+                } catch (e) {
+                    console.error('Check community_committees error:', e.message);
+                }
+
+                try {
+                    const posRes = await client.query(`
                         SELECT
                             vc.position_name,
                             vc.committee_name,
                             UPPER(COALESCE(cc.committee_type_code, '')) AS committee_type_code
                         FROM village_committees vc
                         LEFT JOIN community_committees cc
-                          ON cc.village_id = vc.village_id
-                         AND (cc.committee_id = vc.committee_id OR cc.committee_name = vc.committee_name)
-                        WHERE vc.account_id = $1::uuid
-                          AND vc.village_id = $2::uuid
+                          ON cc.village_id::text = vc.village_id::text
+                         AND (cc.committee_id::text = vc.committee_id::text OR cc.committee_name = vc.committee_name)
+                        WHERE vc.account_id::text = $1
+                          AND vc.village_id::text = $2
                           AND COALESCE(cc.is_active, true) = true
-                    `, [targetAccountId, ctx.village_id])
-                    : Promise.resolve({ rows: [] })
-            ]);
+                    `, [String(targetAccountId), String(ctx.village_id)]);
 
-            hasWallet = walletRes.rows.length > 0;
-
-            for (const row of commRes.rows) {
-                if (row.code) activeCommitteeTypes.add(row.code);
+                    for (const row of posRes.rows) {
+                        const pos = String(row.position_name || '').trim();
+                        const typeCode = String(row.committee_type_code || '').trim().toUpperCase();
+                        if (pos) {
+                            allUserPositions.add(pos);
+                            if (typeCode) {
+                                if (!userPositionsByType.has(typeCode)) {
+                                    userPositionsByType.set(typeCode, new Set());
+                                }
+                                userPositionsByType.get(typeCode).add(pos);
+                            }
+                        }
+                    }
+                } catch (e) {
+                    console.error('Check village_committees error:', e.message);
+                }
             }
+
             if (ctx.village_modules?.water) {
                 activeCommitteeTypes.add('WATER');
-            }
-
-            for (const row of posRes.rows) {
-                const pos = String(row.position_name || '').trim();
-                const typeCode = String(row.committee_type_code || '').trim().toUpperCase();
-                if (pos) {
-                    allUserPositions.add(pos);
-                    if (typeCode) {
-                        if (!userPositionsByType.has(typeCode)) {
-                            userPositionsByType.set(typeCode, new Set());
-                        }
-                        userPositionsByType.get(typeCode).add(pos);
-                    }
-                }
             }
         }
 
@@ -2550,7 +2561,7 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
                 FROM sys_menus m
                 LEFT JOIN sys_menu_groups g ON m.group_id = g.group_id
                 WHERE m.is_active = true
-                  AND COALESCE(m.app_code, 'BANRAO_WEB') = 'BANRAO_WEB'
+                  AND COALESCE(NULLIF(m.app_code, ''), 'BANRAO_WEB') = 'BANRAO_WEB'
                   AND COALESCE(m.group_id, 0) NOT IN (10, 11)
                 ORDER BY group_order ASC, m.display_order ASC, m.menu_id ASC
             `);
@@ -2585,7 +2596,7 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
                      OR (p.role_template_code IS NOT NULL AND p.role_template_code = ANY($2::text[]))
                  )
                 WHERE m.is_active = true
-                  AND COALESCE(m.app_code, 'BANRAO_WEB') = 'BANRAO_WEB'
+                  AND COALESCE(NULLIF(m.app_code, ''), 'BANRAO_WEB') = 'BANRAO_WEB'
                   AND COALESCE(m.group_id, 0) NOT IN (10, 11)
                 GROUP BY
                     m.menu_id, m.group_id, g.group_name, g.display_order,
@@ -2598,7 +2609,7 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
 
         const groupMap = new Map();
         const permissionsMap = {};
-        const seenPaths = new Set(); // ป้องกันเมนูซ้ำ
+        const seenPaths = new Set();
         const waterEnabled = activeCommitteeTypes.has('WATER');
 
         for (const r of menuRows) {
@@ -2609,21 +2620,14 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
             const reqCommType = String(r.required_committee_type || '').trim().toUpperCase();
 
             if (!ctx.is_super_admin) {
-                // กฎ 1: ทุกคนเห็น (เช่น /profile)
                 if (rule === 'ALL') {
-                    // ผ่านทันที
-                }
-                // กฎ 2: เห็นเฉพาะคนที่เปิด Wallet แล้วเท่านั้น (เช่น /bank-accounts)
-                else if (rule === 'HAS_WALLET') {
+                    // ทุกคนเห็น (เช่น /profile)
+                } else if (rule === 'HAS_WALLET') {
                     if (!hasWallet) continue;
-                }
-                // กฎ 3: หมู่บ้านต้องเปิดผังนั้นอยู่ (เช่น /water-request, /my-water-bills)
-                else if (rule === 'VILLAGE_COMMITTEE_ACTIVE') {
+                } else if (rule === 'VILLAGE_COMMITTEE_ACTIVE') {
                     if (reqCommType && !activeCommitteeTypes.has(reqCommType)) continue;
                     if (r.route_path === '/my-water-bills' && !ctx.has_water_meter) continue;
-                }
-                // กฎ 4: หมู่บ้านต้องเปิดผังนั้น + ผู้ใช้ต้องมีตำแหน่งในผังนั้นจริง (เช่น /water-billing, /water-users)
-                else if (rule === 'COMMITTEE_ROLE') {
+                } else if (rule === 'COMMITTEE_ROLE') {
                     if (reqCommType && !activeCommitteeTypes.has(reqCommType)) continue;
 
                     const allowedRoles = Array.isArray(r.selected_roles)
@@ -2634,7 +2638,6 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
                         ? (userPositionsByType.get(reqCommType) || new Set())
                         : allUserPositions;
 
-                    // ต้องมีตำแหน่งในผังนี้ (ถ้ามีการระบุ selected_roles ต้องตรงกับตำแหน่งที่กำหนดด้วย)
                     if (positionsInTargetComm.size === 0) continue;
                     if (allowedRoles.length > 0) {
                         const matched = Array.from(positionsInTargetComm).some((pName) =>
@@ -2642,13 +2645,10 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
                         );
                         if (!matched) continue;
                     }
-                }
-                // กฎเดิม: MATRIX (สำหรับเมนูอื่นๆ ที่ยังไม่ได้เปลี่ยนกฎ)
-                else {
+                } else {
                     if (!r.matrix_can_view) continue;
                 }
 
-                // เงื่อนไขเสริมเดิม: ซ่อนเมนูประปาหากหมู่บ้านไม่มีผังประปา
                 if (['/water-users', '/water-billing', '/my-water-bills'].includes(r.route_path) && !waterEnabled) {
                     continue;
                 }
