@@ -2878,51 +2878,6 @@ app.post('/api/community-places', async (req, res) => {
     }
 });
 
-// ==========================================
-// API: อัปโหลดรูปภาพขึ้น Cloudflare Images
-// ==========================================
-app.post('/api/upload-image', upload.single('image'), async (req, res) => {
-    try {
-        if (!req.file) {
-            return res.status(400).json({ success: false, message: 'ไม่มีไฟล์รูปภาพถูกส่งมา' });
-        }
-
-        const CLOUDFLARE_ACCOUNT_ID = process.env.CF_ACCOUNT_ID; 
-        const CLOUDFLARE_API_TOKEN = process.env.CF_API_TOKEN;
-
-        const formData = new FormData();
-        
-        // 🌟 จุดที่แก้ไข: แปลง Buffer เป็น Blob ก่อนส่งเข้า FormData 🌟
-        const imageBlob = new Blob([req.file.buffer], { type: req.file.mimetype });
-        
-        // แนบไฟล์ Blob ลงไป พร้อมกำหนดชื่อไฟล์เป็น Parameter ที่ 3
-        formData.append('file', imageBlob, req.file.originalname);
-
-        const response = await fetch(`https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/images/v1`, {
-            method: 'POST',
-            headers: {
-                'Authorization': `Bearer ${CLOUDFLARE_API_TOKEN}`
-                // ไม่ต้องใส่ 'Content-Type' ปล่อยให้ FormData จัดการ Boundary เอง
-            },
-            body: formData
-        });
-
-        const data = await response.json();
-
-        if (data.success) {
-            // ดึง URL รูปภาพจาก Cloudflare (ส่วนใหญ่ variants ตัวแรกจะใช้งานได้)
-            const imageUrl = data.result.variants[0]; 
-            res.json({ success: true, imageUrl: imageUrl });
-        } else {
-            console.error('Cloudflare Error:', data.errors);
-            res.status(500).json({ success: false, message: 'อัปโหลด Cloudflare ไม่สำเร็จ', errors: data.errors });
-        }
-
-    } catch (error) {
-        console.error('Upload Error:', error);
-        res.status(500).json({ success: false, message: 'Internal Server Error' });
-    }
-});
 
 
 // ==========================================
