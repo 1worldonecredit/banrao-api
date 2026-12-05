@@ -2447,9 +2447,8 @@ app.post('/api/login', async (req, res) => {
         client.release();
     }
 });
-
 // ==========================================
-// 🌟 API ดึงเมนู Sidebar แบบ Dynamic ตามสิทธิ์จริง + โมดูลที่มีจริงในหมู่บ้านนั้น
+// 🌟 API ดึงเมนู Sidebar แบบ Dynamic ตามสิทธิ์จริง + เช็ก Wallet + ผังคณะกรรมการจริงของหมู่บ้าน
 // ==========================================
 app.get('/api/sidebar-menus/:accountId', async (req, res) => {
     const decoded = verifyRequestJwt(req);
@@ -2470,6 +2469,70 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
         }
 
         const ctx = secCheck.context;
+
+        // 1. เช็กสถานะจริงแบบเรียลไทม์: เปิด Wallet แล้วหรือยัง + หมู่บ้านเปิดผังอะไรบ้าง + ตำแหน่งในผัง
+        let hasWallet = false;
+        const activeCommitteeTypes = new Set();
+        const userPositionsByType = new Map(); // { 'WATER': Set(['คนจดมิเตอร์น้ำ', ...]) }
+        const allUserPositions = new Set();
+
+        if (!ctx.is_super_admin) {
+            const [walletRes, commRes, posRes] = await Promise.all([
+                client.query(`
+                    SELECT 1 FROM wallets
+                    WHERE (account_id = $1::uuid OR owner_id = $1::uuid)
+                      AND COALESCE(UPPER(status), 'ACTIVE') NOT IN ('CLOSED', 'INACTIVE', 'DELETED')
+                    LIMIT 1
+                `, [targetAccountId]),
+                ctx.village_id
+                    ? client.query(`
+                        SELECT DISTINCT UPPER(COALESCE(committee_type_code, '')) AS code
+                        FROM community_committees
+                        WHERE village_id = $1::uuid AND is_active = true
+                    `, [ctx.village_id])
+                    : Promise.resolve({ rows: [] }),
+                ctx.village_id
+                    ? client.query(`
+                        SELECT
+                            vc.position_name,
+                            vc.committee_name,
+                            UPPER(COALESCE(cc.committee_type_code, '')) AS committee_type_code
+                        FROM village_committees vc
+                        LEFT JOIN community_committees cc
+                          ON cc.village_id = vc.village_id
+                         AND (cc.committee_id = vc.committee_id OR cc.committee_name = vc.committee_name)
+                        WHERE vc.account_id = $1::uuid
+                          AND vc.village_id = $2::uuid
+                          AND COALESCE(cc.is_active, true) = true
+                    `, [targetAccountId, ctx.village_id])
+                    : Promise.resolve({ rows: [] })
+            ]);
+
+            hasWallet = walletRes.rows.length > 0;
+
+            for (const row of commRes.rows) {
+                if (row.code) activeCommitteeTypes.add(row.code);
+            }
+            if (ctx.village_modules?.water) {
+                activeCommitteeTypes.add('WATER');
+            }
+
+            for (const row of posRes.rows) {
+                const pos = String(row.position_name || '').trim();
+                const typeCode = String(row.committee_type_code || '').trim().toUpperCase();
+                if (pos) {
+                    allUserPositions.add(pos);
+                    if (typeCode) {
+                        if (!userPositionsByType.has(typeCode)) {
+                            userPositionsByType.set(typeCode, new Set());
+                        }
+                        userPositionsByType.get(typeCode).add(pos);
+                    }
+                }
+            }
+        }
+
+        // 2. ดึงเมนูทั้งหมด พร้อม visibility_rule และสิทธิ์จาก Matrix เดิม
         let menuRows = [];
 
         if (ctx.is_super_admin) {
@@ -2479,6 +2542,10 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
                     COALESCE(g.display_order, 99) AS group_order,
                     m.menu_name, m.icon_name, COALESCE(m.route_path, m.path) AS route_path,
                     m.display_order,
+                    COALESCE(m.visibility_rule, 'MATRIX') AS visibility_rule,
+                    m.required_committee_type,
+                    m.selected_roles,
+                    true AS matrix_can_view,
                     true AS can_view, true AS can_create, true AS can_edit, true AS can_delete, true AS can_approve
                 FROM sys_menus m
                 LEFT JOIN sys_menu_groups g ON m.group_id = g.group_id
@@ -2499,22 +2566,31 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
                     m.icon_name,
                     COALESCE(m.route_path, m.path) AS route_path,
                     m.display_order,
-                    BOOL_OR(p.can_view) AS can_view,
-                    BOOL_OR(p.can_create) AS can_create,
-                    BOOL_OR(p.can_edit) AS can_edit,
-                    BOOL_OR(p.can_delete) AS can_delete,
-                    BOOL_OR(p.can_approve) AS can_approve
+                    COALESCE(m.visibility_rule, 'MATRIX') AS visibility_rule,
+                    m.required_committee_type,
+                    m.selected_roles,
+                    COALESCE(BOOL_OR(p.can_view), false) AS matrix_can_view,
+                    COALESCE(BOOL_OR(p.can_create), false) AS can_create,
+                    COALESCE(BOOL_OR(p.can_edit), false) AS can_edit,
+                    COALESCE(BOOL_OR(p.can_delete), false) AS can_delete,
+                    COALESCE(BOOL_OR(p.can_approve), false) AS can_approve
                 FROM sys_menus m
                 LEFT JOIN sys_menu_groups g ON m.group_id = g.group_id
-                JOIN sys_menu_permissions p ON p.menu_id = m.menu_id AND p.is_active = true
+                LEFT JOIN sys_menu_permissions p
+                  ON p.menu_id = m.menu_id
+                 AND p.is_active = true
+                 AND p.can_view = true
+                 AND (
+                     (p.tier_code IS NOT NULL AND p.tier_code = $1)
+                     OR (p.role_template_code IS NOT NULL AND p.role_template_code = ANY($2::text[]))
+                 )
                 WHERE m.is_active = true
+                  AND COALESCE(m.app_code, 'BANRAO_WEB') = 'BANRAO_WEB'
                   AND COALESCE(m.group_id, 0) NOT IN (10, 11)
-                  AND p.can_view = true
-                  AND (
-                      (p.tier_code IS NOT NULL AND p.tier_code = $1)
-                      OR (p.role_template_code IS NOT NULL AND p.role_template_code = ANY($2::text[]))
-                  )
-                GROUP BY m.menu_id, m.group_id, g.group_name, g.display_order, m.menu_name, m.icon_name, m.route_path, m.path, m.display_order
+                GROUP BY
+                    m.menu_id, m.group_id, g.group_name, g.display_order,
+                    m.menu_name, m.icon_name, m.route_path, m.path,
+                    m.display_order, m.visibility_rule, m.required_committee_type, m.selected_roles
                 ORDER BY group_order ASC, m.display_order ASC, m.menu_id ASC
             `, [ctx.tier_code, ctx.role_templates]);
             menuRows = mRes.rows;
@@ -2522,29 +2598,69 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
 
         const groupMap = new Map();
         const permissionsMap = {};
-        const waterEnabled = Boolean(ctx.village_modules?.water);
+        const seenPaths = new Set(); // ป้องกันเมนูซ้ำ
+        const waterEnabled = activeCommitteeTypes.has('WATER');
 
         for (const r of menuRows) {
             if (!r.route_path) continue;
+            if (seenPaths.has(r.route_path)) continue;
 
-            // 1. ซ่อนเมนูระบบประปาทั้งหมด หากหมู่บ้านนี้ไม่ได้เปิด/สร้างผังประปาหมู่บ้าน
-            if (
-                !ctx.is_super_admin &&
-                ['/water-users', '/water-billing', '/my-water-bills'].includes(r.route_path) &&
-                !waterEnabled
-            ) {
-                continue;
+            const rule = String(r.visibility_rule || 'MATRIX').toUpperCase();
+            const reqCommType = String(r.required_committee_type || '').trim().toUpperCase();
+
+            if (!ctx.is_super_admin) {
+                // กฎ 1: ทุกคนเห็น (เช่น /profile)
+                if (rule === 'ALL') {
+                    // ผ่านทันที
+                }
+                // กฎ 2: เห็นเฉพาะคนที่เปิด Wallet แล้วเท่านั้น (เช่น /bank-accounts)
+                else if (rule === 'HAS_WALLET') {
+                    if (!hasWallet) continue;
+                }
+                // กฎ 3: หมู่บ้านต้องเปิดผังนั้นอยู่ (เช่น /water-request, /my-water-bills)
+                else if (rule === 'VILLAGE_COMMITTEE_ACTIVE') {
+                    if (reqCommType && !activeCommitteeTypes.has(reqCommType)) continue;
+                    if (r.route_path === '/my-water-bills' && !ctx.has_water_meter) continue;
+                }
+                // กฎ 4: หมู่บ้านต้องเปิดผังนั้น + ผู้ใช้ต้องมีตำแหน่งในผังนั้นจริง (เช่น /water-billing, /water-users)
+                else if (rule === 'COMMITTEE_ROLE') {
+                    if (reqCommType && !activeCommitteeTypes.has(reqCommType)) continue;
+
+                    const allowedRoles = Array.isArray(r.selected_roles)
+                        ? r.selected_roles.map((x) => String(x).trim())
+                        : [];
+
+                    const positionsInTargetComm = reqCommType
+                        ? (userPositionsByType.get(reqCommType) || new Set())
+                        : allUserPositions;
+
+                    // ต้องมีตำแหน่งในผังนี้ (ถ้ามีการระบุ selected_roles ต้องตรงกับตำแหน่งที่กำหนดด้วย)
+                    if (positionsInTargetComm.size === 0) continue;
+                    if (allowedRoles.length > 0) {
+                        const matched = Array.from(positionsInTargetComm).some((pName) =>
+                            allowedRoles.includes(pName)
+                        );
+                        if (!matched) continue;
+                    }
+                }
+                // กฎเดิม: MATRIX (สำหรับเมนูอื่นๆ ที่ยังไม่ได้เปลี่ยนกฎ)
+                else {
+                    if (!r.matrix_can_view) continue;
+                }
+
+                // เงื่อนไขเสริมเดิม: ซ่อนเมนูประปาหากหมู่บ้านไม่มีผังประปา
+                if (['/water-users', '/water-billing', '/my-water-bills'].includes(r.route_path) && !waterEnabled) {
+                    continue;
+                }
+                if (r.route_path === '/my-water-bills' && !ctx.has_water_meter) {
+                    continue;
+                }
+                if (r.route_path === '/register-village' && ctx.village_id) {
+                    continue;
+                }
             }
 
-            // 2. ซ่อนเมนู "บิลล์ค่าน้ำ" หากบ้านของบุคคลนี้ไม่ได้ติดตั้งมิเตอร์น้ำ
-            if (!ctx.is_super_admin && r.route_path === '/my-water-bills' && !ctx.has_water_meter) {
-                continue;
-            }
-
-            // 3. ซ่อนเมนู "ลงทะเบียนหมู่บ้าน" หากบัญชีนี้สังกัดหมู่บ้านที่ลงทะเบียนแล้ว (ยกเว้น Super Admin)
-            if (!ctx.is_super_admin && r.route_path === '/register-village' && ctx.village_id) {
-                continue;
-            }
+            seenPaths.add(r.route_path);
 
             if (!groupMap.has(r.group_id)) {
                 groupMap.set(r.group_id, {
@@ -2561,9 +2677,9 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
             });
 
             permissionsMap[r.route_path] = {
-                can_view: Boolean(r.can_view),
-                can_create: Boolean(r.can_create),
-                can_edit: Boolean(r.can_edit),
+                can_view: true,
+                can_create: Boolean(r.can_create || rule === 'ALL' || rule === 'HAS_WALLET'),
+                can_edit: Boolean(r.can_edit || rule === 'ALL' || rule === 'HAS_WALLET'),
                 can_delete: Boolean(r.can_delete),
                 can_approve: Boolean(r.can_approve)
             };
@@ -2573,7 +2689,11 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
             success: true,
             data: Array.from(groupMap.values()),
             permissionsMap,
-            securityContext: ctx
+            securityContext: {
+                ...ctx,
+                has_wallet: hasWallet,
+                active_committee_types: Array.from(activeCommitteeTypes)
+            }
         });
     } catch (err) {
         console.error('Get Sidebar Menus Error:', err);
