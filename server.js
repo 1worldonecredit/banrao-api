@@ -17622,6 +17622,44 @@ app.post('/api/water/requests/:requestId/complete', async (req, res) => {
         client.release();
     }
 });
+// ค้นหาลูกบ้านด้วยเลขบัตรประชาชน 13 หลัก (ค้นเฉพาะในหมู่บ้านที่เลือกผ่าน households + household_members)
+app.get('/api/public/search-citizen-by-id-card', async (req, res) => {
+    const { village_id, citizen_id } = req.query;
+    const cleanId = String(citizen_id || '').replace(/\D/g, '');
+
+    if (!village_id || cleanId.length !== 13) {
+        return res.status(400).json({ success: false, message: 'กรุณาระบุหมู่บ้านและเลขบัตรประชาชน 13 หลัก' });
+    }
+
+    try {
+        const result = await pgPool.query(`
+            SELECT
+                m.member_id,
+                m.first_name,
+                m.last_name,
+                m.nickname,
+                COALESCE(h.house_no, '') AS house_no,
+                (m.account_id IS NOT NULL) AS already_registered
+            FROM household_members m
+            INNER JOIN households h ON h.household_id = m.household_id
+            WHERE h.village_id = $1::uuid
+              AND (
+                  m.citizen_id = $2
+                  OR regexp_replace(COALESCE(m.citizen_id, ''), '[^0-9]', '', 'g') = $2
+              )
+            LIMIT 1
+        `, [String(village_id).trim(), cleanId]);
+
+        if (result.rows.length === 0) {
+            return res.json({ success: true, found: false, data: null });
+        }
+
+        res.json({ success: true, found: true, data: result.rows[0] });
+    } catch (err) {
+        console.error('Search Citizen By ID Card Error:', err);
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
 
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
