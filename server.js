@@ -2554,17 +2554,25 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
                 }
             }
 
-            // ผู้ใหญ่บ้านประจำหมู่บ้าน ต้องเห็นเมนูฝั่งผู้นำชุมชน (LEADER) เสมอ
-            const isHeadman = Array.isArray(ctx.role_templates) && ctx.role_templates.includes('ผู้ใหญ่บ้าน');
+            // ผู้ใหญ่บ้านประจำหมู่บ้าน ต้องเห็นเมนูพื้นฐานทั้งหมด (ข้อ 1-5) และทุกเมนูที่ติ๊กสิทธิ์ 'ผู้ใหญ่บ้าน'
+            const isHeadman =
+                (Array.isArray(ctx.role_templates) && ctx.role_templates.some((r) => String(r).includes('ผู้ใหญ่บ้าน'))) ||
+                String(ctx.role_name || '').includes('ผู้ใหญ่บ้าน') ||
+                String(ctx.tier_code || '').toUpperCase().includes('HEADMAN') ||
+                Boolean(ctx.is_headman);
+
             if (isHeadman) {
                 allUserPositions.add('ผู้ใหญ่บ้าน');
-                if (!userPositionsByType.has('LEADER')) {
-                    userPositionsByType.set('LEADER', new Set());
-                }
-                userPositionsByType.get('LEADER').add('ผู้ใหญ่บ้าน');
                 activeCommitteeTypes.add('LEADER');
+                // ใส่สิทธิ์ 'ผู้ใหญ่บ้าน' ให้ทุกผังที่หมู่บ้านเปิดใช้งาน (ทั้ง LEADER, WATER ฯลฯ)
+                for (const commCode of activeCommitteeTypes) {
+                    if (!userPositionsByType.has(commCode)) {
+                        userPositionsByType.set(commCode, new Set());
+                    }
+                    userPositionsByType.get(commCode).add('ผู้ใหญ่บ้าน');
+                }
             }
-            
+
             if (ctx.village_modules?.water) {
                 activeCommitteeTypes.add('WATER');
             }
