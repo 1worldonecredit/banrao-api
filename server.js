@@ -17848,6 +17848,198 @@ app.get('/api/public/tts', async (req, res) => {
     }
 });
 
+// =========================================================================
+// 🎙️ API หน้าต้อนรับ (Welcome Slides + Popup) และสคริปต์เสียง AI Cyrus
+// =========================================================================
+
+// 1. หน้าบ้านดึงข้อมูลหน้าต้อนรับทั้งหมดในครั้งเดียว (Slides + Popup ที่เปิดใช้งานและอยู่ในช่วงเวลา)
+app.get('/api/public/welcome-config', async (req, res) => {
+    try {
+        const [slidesRes, popupRes] = await Promise.all([
+            pgPool.query(`
+                SELECT slide_id, campaign_code, title, subtitle, speech_text, image_url, duration_sec, display_order
+                FROM sys_welcome_slides
+                WHERE is_active = true
+                  AND (start_date IS NULL OR start_date <= NOW())
+                  AND (end_date IS NULL OR end_date >= NOW())
+                ORDER BY display_order ASC, slide_id ASC
+            `),
+            pgPool.query(`
+                SELECT popup_id, title, content, speech_text, image_url, action_label, action_url
+                FROM sys_welcome_popups
+                WHERE is_active = true
+                  AND (start_date IS NULL OR start_date <= NOW())
+                  AND (end_date IS NULL OR end_date >= NOW())
+                ORDER BY popup_id DESC
+                LIMIT 1
+            `)
+        ]);
+
+        res.json({
+            success: true,
+            slides: slidesRes.rows,
+            popup: popupRes.rows[0] || null
+        });
+    } catch (err) {
+        console.error('Get Welcome Config Error:', err);
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 2. หน้าบ้านดึงสคริปต์คำพูด AI Cyrus ตามรหัสหน้า (เช่น REGISTER_VILLAGE)
+app.get('/api/public/cyrus-scripts/:pageCode', async (req, res) => {
+    try {
+        const pageCode = String(req.params.pageCode || '').trim().toUpperCase();
+        const result = await pgPool.query(`
+            SELECT step_key, speech_text, speech_rate
+            FROM sys_cyrus_scripts
+            WHERE page_code = $1 AND is_active = true
+        `, [pageCode]);
+
+        const scriptsMap = {};
+        for (const row of result.rows) {
+            scriptsMap[row.step_key] = {
+                text: row.speech_text,
+                rate: Number(row.speech_rate) || 1.10
+            };
+        }
+        res.json({ success: true, data: scriptsMap });
+    } catch (err) {
+        console.error('Get Cyrus Scripts Error:', err);
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 3. หลังบ้าน (banrao_emp): ดึงข้อมูลจัดการทั้งหมด (Slides + Popups + Cyrus Scripts)
+app.get('/api/admin/welcome-cms/overview', async (req, res) => {
+    try {
+        const [slidesRes, popupsRes, scriptsRes] = await Promise.all([
+            pgPool.query(`SELECT * FROM sys_welcome_slides ORDER BY display_order ASC, slide_id ASC`),
+            pgPool.query(`SELECT * FROM sys_welcome_popups ORDER BY popup_id DESC`),
+            pgPool.query(`SELECT * FROM sys_cyrus_scripts ORDER BY page_code ASC, script_id ASC`)
+        ]);
+        res.json({
+            success: true,
+            slides: slidesRes.rows,
+            popups: popupsRes.rows,
+            scripts: scriptsRes.rows
+        });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 4. หลังบ้าน: เพิ่ม / แก้ไข / ลบ สไลด์หน้าต้อนรับ
+app.post('/api/admin/welcome-slides', async (req, res) => {
+    const { campaign_code, title, subtitle, speech_text, image_url, duration_sec, display_order, is_active, start_date, end_date } = req.body;
+    if (!title || !speech_text) return res.status(400).json({ success: false, message: 'กรุณาระบุหัวข้อและคำพูดของ AI Cyrus' });
+    try {
+        const result = await pgPool.query(`
+            INSERT INTO sys_welcome_slides (campaign_code, title, subtitle, speech_text, image_url, duration_sec, display_order, is_active, start_date, end_date)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *
+        `, [
+            campaign_code || 'DEFAULT', title.trim(), subtitle || '', speech_text.trim(),
+            image_url || '', Number(duration_sec) || 8, Number(display_order) || 1,
+            is_active !== false, start_date || null, end_date || null
+        ]);
+        res.json({ success: true, data: result.rows[0] });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+app.put('/api/admin/welcome-slides/:id', async (req, res) => {
+    const { campaign_code, title, subtitle, speech_text, image_url, duration_sec, display_order, is_active, start_date, end_date } = req.body;
+    try {
+        const result = await pgPool.query(`
+            UPDATE sys_welcome_slides
+            SET campaign_code = $1, title = $2, subtitle = $3, speech_text = $4,
+                image_url = $5, duration_sec = $6, display_order = $7,
+                is_active = $8, start_date = $9, end_date = $10, updated_at = NOW()
+            WHERE slide_id = $11 RETURNING *
+        `, [
+            campaign_code || 'DEFAULT', title.trim(), subtitle || '', speech_text.trim(),
+            image_url || '', Number(duration_sec) || 8, Number(display_order) || 1,
+            is_active !== false, start_date || null, end_date || null, req.params.id
+        ]);
+        res.json({ success: true, data: result.rows[0] });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+app.delete('/api/admin/welcome-slides/:id', async (req, res) => {
+    try {
+        await pgPool.query(`DELETE FROM sys_welcome_slides WHERE slide_id = $1`, [req.params.id]);
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 5. หลังบ้าน: เพิ่ม / แก้ไข / ลบ Popup ข่าวสาร
+app.post('/api/admin/welcome-popups', async (req, res) => {
+    const { title, content, speech_text, image_url, action_label, action_url, is_active, start_date, end_date } = req.body;
+    if (!title || !speech_text) return res.status(400).json({ success: false, message: 'กรุณาระบุหัวข้อและคำพูดของ Popup' });
+    try {
+        const result = await pgPool.query(`
+            INSERT INTO sys_welcome_popups (title, content, speech_text, image_url, action_label, action_url, is_active, start_date, end_date)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *
+        `, [
+            title.trim(), content || '', speech_text.trim(), image_url || '',
+            action_label || 'ดูข่าวสารเพิ่มเติม', action_url || '/shop',
+            is_active !== false, start_date || null, end_date || null
+        ]);
+        res.json({ success: true, data: result.rows[0] });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+app.put('/api/admin/welcome-popups/:id', async (req, res) => {
+    const { title, content, speech_text, image_url, action_label, action_url, is_active, start_date, end_date } = req.body;
+    try {
+        const result = await pgPool.query(`
+            UPDATE sys_welcome_popups
+            SET title = $1, content = $2, speech_text = $3, image_url = $4,
+                action_label = $5, action_url = $6, is_active = $7,
+                start_date = $8, end_date = $9, updated_at = NOW()
+            WHERE popup_id = $10 RETURNING *
+        `, [
+            title.trim(), content || '', speech_text.trim(), image_url || '',
+            action_label || 'ดูข่าวสารเพิ่มเติม', action_url || '/shop',
+            is_active !== false, start_date || null, end_date || null, req.params.id
+        ]);
+        res.json({ success: true, data: result.rows[0] });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+app.delete('/api/admin/welcome-popups/:id', async (req, res) => {
+    try {
+        await pgPool.query(`DELETE FROM sys_welcome_popups WHERE popup_id = $1`, [req.params.id]);
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+// 6. หลังบ้าน: แก้ไขสคริปต์คำพูด AI Cyrus
+app.put('/api/admin/cyrus-scripts/:id', async (req, res) => {
+    const { speech_text, speech_rate, is_active } = req.body;
+    try {
+        const result = await pgPool.query(`
+            UPDATE sys_cyrus_scripts
+            SET speech_text = $1, speech_rate = $2, is_active = $3, updated_at = NOW()
+            WHERE script_id = $4 RETURNING *
+        `, [String(speech_text || '').trim(), Number(speech_rate) || 1.10, is_active !== false, req.params.id]);
+        res.json({ success: true, data: result.rows[0] });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
 });
