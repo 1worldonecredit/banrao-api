@@ -3,16 +3,15 @@ const express = require('express');
 module.exports = function createChatRouter(pgPool) {
     const router = express.Router();
 
-    // 1. ซิงก์กรุ๊ปหมู่บ้านอัตโนมัติ (สร้างกรุ๊ปชื่อหมู่บ้าน + ตั้งผู้ใหญ่บ้านเป็น ADMIN + ดึงลูกบ้านทุกคนเข้ากรุ๊ป)
+    // 1. ซิงก์กรุ๊ปหมู่บ้านอัตโนมัติ (สร้างกรุ๊ปชื่อหมู่บ้าน + ผู้ใหญ่บ้านเป็น ADMIN + ดึงลูกบ้านทุกคนเข้ากรุ๊ป)
     router.post('/sync-village-group', async (req, res) => {
         const { account_id } = req.body;
         if (!account_id) return res.status(400).json({ success: false, message: 'Missing account_id' });
 
         try {
-            // ดึงข้อมูลหมู่บ้านของผู้ใช้คนนี้
             const userRes = await pgPool.query(
                 `SELECT a.account_id, a.village_id, v.village_no, v.village_name, v.headman_account_id
-                 FROM accounts a
+                 FROM user_accounts a
                  JOIN villages v ON a.village_id = v.village_id
                  WHERE a.account_id::text = $1
                  LIMIT 1`,
@@ -26,7 +25,6 @@ module.exports = function createChatRouter(pgPool) {
             const { village_id, village_no, village_name, headman_account_id } = userRes.rows[0];
             const groupName = `หมู่ที่ ${village_no || ''} ${village_name || ''}`.trim();
 
-            // สร้างหรืออัปเดตชื่อกรุ๊ปประจำหมู่บ้าน
             const roomRes = await pgPool.query(
                 `INSERT INTO chat_rooms (room_type, room_name, village_id, created_by, last_message_text)
                  VALUES ('VILLAGE_OFFICIAL', $1, $2, $3, 'ยินดีต้อนรับสู่กลุ่มประจำหมู่บ้าน')
@@ -37,12 +35,11 @@ module.exports = function createChatRouter(pgPool) {
             );
             const room = roomRes.rows[0];
 
-            // ดึงประชาชนทุกคนในหมู่บ้านนี้เข้ากรุ๊ปอัตโนมัติ (ผู้ใหญ่บ้านได้สิทธิ์ ADMIN)
             await pgPool.query(
                 `INSERT INTO chat_room_members (room_id, account_id, member_role)
                  SELECT $1, a.account_id::text,
                         CASE WHEN a.account_id::text = $3 THEN 'ADMIN' ELSE 'MEMBER' END
-                 FROM accounts a
+                 FROM user_accounts a
                  WHERE a.village_id::text = $2
                  ON CONFLICT (room_id, account_id) DO UPDATE
                  SET member_role = EXCLUDED.member_role, is_active = true`,
@@ -56,7 +53,7 @@ module.exports = function createChatRouter(pgPool) {
         }
     });
 
-    // 2. ดึงรายการห้องแชททั้งหมดของผู้ใช้ (พร้อมจำนวนข้อความยังไม่อ่าน + โปรไฟล์คู่สนทนา)
+    // 2. ดึงรายการห้องแชททั้งหมดของผู้ใช้
     router.get('/rooms', async (req, res) => {
         const { account_id } = req.query;
         if (!account_id) return res.status(400).json({ success: false, message: 'Missing account_id' });
@@ -73,14 +70,15 @@ module.exports = function createChatRouter(pgPool) {
                        AND msg.sender_account_id <> $1
                        AND msg.created_at > COALESCE(m.last_read_at, '1970-01-01')) AS unread_count,
                     other_acc.account_id AS peer_account_id,
-                    CONCAT(other_acc.first_name, ' ', other_acc.last_name) AS peer_name,
-                    other_acc.profile_image AS peer_avatar
+                    COALESCE(NULLIF(TRIM(CONCAT(other_acc.first_name, ' ', other_acc.last_name)), ''), other_acc.nickname, 'ผู้ใช้งาน') AS peer_name,
+                    NULL::text AS peer_avatar
                  FROM chat_room_members m
                  JOIN chat_rooms r ON r.room_id = m.room_id
                  LEFT JOIN LATERAL (
-                    SELECT a.account_id, a.first_name, a.last_name, a.profile_image
+                    SELECT a.account_id, p.first_name, p.last_name, p.nickname
                     FROM chat_room_members om
-                    JOIN accounts a ON a.account_id::text = om.account_id
+                    JOIN user_accounts a ON a.account_id::text = om.account_id
+                    LEFT JOIN user_profiles p ON p.profile_id = a.profile_id
                     WHERE om.room_id = r.room_id AND om.account_id <> $1 AND r.room_type = 'DIRECT'
                     LIMIT 1
                  ) other_acc ON true
@@ -95,7 +93,7 @@ module.exports = function createChatRouter(pgPool) {
         }
     });
 
-    // 3. เปิดแชทเดี่ยว 1-ต่อ-1 (ถ้ามีห้องเดิมอยู่แล้วคืนห้องเดิม)
+    // 3. เปิดแชทเดี่ยว 1-ต่อ-1
     router.post('/direct', async (req, res) => {
         const { my_account_id, target_account_id } = req.body;
         if (!my_account_id || !target_account_id) {
@@ -132,7 +130,8 @@ module.exports = function createChatRouter(pgPool) {
             res.status(500).json({ success: false, message: err.message });
         }
     });
-// 4. ดึงข้อความในห้องแชท (รองรับ after_id รีเฟรชไว + ส่งสถานะการอ่าน)
+
+    // 4. ดึงข้อความในห้องแชท (รองรับ after_id รีเฟรชไว + ส่งสถานะการอ่าน ✓✓)
     router.get('/rooms/:roomId/messages', async (req, res) => {
         const { roomId } = req.params;
         const { account_id, after_id = 0, limit = 80 } = req.query;
@@ -143,17 +142,17 @@ module.exports = function createChatRouter(pgPool) {
                 `SELECT
                     msg.message_id, msg.room_id, msg.sender_account_id, msg.message_type,
                     msg.content, msg.media_urls, msg.reply_to_id, msg.created_at,
-                    CONCAT(a.first_name, ' ', a.last_name) AS sender_name,
-                    a.profile_image AS sender_avatar
+                    COALESCE(NULLIF(TRIM(CONCAT(p.first_name, ' ', p.last_name)), ''), p.nickname, 'สมาชิก') AS sender_name,
+                    NULL::text AS sender_avatar
                  FROM chat_messages msg
-                 LEFT JOIN accounts a ON a.account_id::text = msg.sender_account_id
+                 LEFT JOIN user_accounts a ON a.account_id::text = msg.sender_account_id
+                 LEFT JOIN user_profiles p ON p.profile_id = a.profile_id
                  WHERE msg.room_id = $1 AND msg.is_deleted = false AND msg.message_id > $2
                  ORDER BY msg.created_at ASC
                  LIMIT $3`,
                 [roomId, afterNum, Math.min(Number(limit) || 80, 200)]
             );
 
-            // อัปเดตเวลาอ่านล่าสุดของเรา
             if (account_id) {
                 await pgPool.query(
                     `UPDATE chat_room_members SET last_read_at = NOW() WHERE room_id = $1 AND account_id = $2`,
@@ -161,10 +160,8 @@ module.exports = function createChatRouter(pgPool) {
                 );
             }
 
-            // ดึงเวลาอ่านล่าสุดของคนอื่นในห้อง (ใช้โชว์ ✓✓ อ่านแล้ว)
             const readRes = await pgPool.query(
-                `SELECT MAX(last_read_at) AS max_other_read_at,
-                        COUNT(*) FILTER (WHERE last_read_at IS NOT NULL)::int AS readers_count
+                `SELECT MAX(last_read_at) AS max_other_read_at
                  FROM chat_room_members
                  WHERE room_id = $1 AND account_id <> $2 AND is_active = true`,
                 [roomId, String(account_id || '')]
@@ -180,7 +177,7 @@ module.exports = function createChatRouter(pgPool) {
         }
     });
 
-    // 5. ส่งข้อความ (รองรับ TEXT / IMAGE_GROUP สูงสุด 20 รูป / VIDEO / AUDIO จาก R2)
+    // 5. ส่งข้อความ (รองรับ TEXT / IMAGE_GROUP สูงสุด 20 รูป / VIDEO / AUDIO)
     router.post('/rooms/:roomId/messages', async (req, res) => {
         const { roomId } = req.params;
         const { sender_account_id, message_type = 'TEXT', content = '', media_urls = [] } = req.body;
@@ -224,14 +221,15 @@ module.exports = function createChatRouter(pgPool) {
         try {
             const keyword = `%${String(q).trim()}%`;
             const result = await pgPool.query(
-                `SELECT account_id, first_name, last_name, nickname, phone_number, profile_image
-                 FROM accounts
-                 WHERE account_id::text <> $1
+                `SELECT a.account_id, p.first_name, p.last_name, p.nickname, a.username_phone AS phone_number
+                 FROM user_accounts a
+                 LEFT JOIN user_profiles p ON p.profile_id = a.profile_id
+                 WHERE a.account_id::text <> $1
                    AND (
-                     village_id = (SELECT village_id FROM accounts WHERE account_id::text = $1 LIMIT 1)
-                     OR ($2 <> '%%' AND (first_name ILIKE $2 OR last_name ILIKE $2 OR phone_number ILIKE $2))
+                     a.village_id = (SELECT village_id FROM user_accounts WHERE account_id::text = $1 LIMIT 1)
+                     OR ($2 <> '%%' AND (p.first_name ILIKE $2 OR p.last_name ILIKE $2 OR p.nickname ILIKE $2 OR a.username_phone ILIKE $2))
                    )
-                 ORDER BY first_name ASC
+                 ORDER BY p.first_name ASC NULLS LAST
                  LIMIT 50`,
                 [String(account_id || ''), keyword]
             );
