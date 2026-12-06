@@ -6292,7 +6292,7 @@ app.patch('/api/admin/frontend-menu-groups/:id/toggle', async (req, res) => {
         res.status(500).json({ success: false, message: err.message });
     }
 });
-JavaScript
+
 // เพิ่มเมนูย่อยใหม่ (รองรับ visibility_rule และ required_committee_type)
 app.post('/api/admin/frontend-menus', async (req, res) => {
     const {
