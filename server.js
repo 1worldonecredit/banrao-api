@@ -18153,6 +18153,9 @@ app.put('/api/admin/cyrus-scripts/:id', async (req, res) => {
     }
 });
 
+const createChatRouter = require('./routes/chatRoutes');
+app.use('/api/chat', createChatRouter(pgPool));
+
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
 });
