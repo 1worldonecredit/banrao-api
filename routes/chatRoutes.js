@@ -239,5 +239,37 @@ module.exports = function createChatRouter(pgPool) {
         }
     });
 
+    // 7. ค้นหาเพื่อนด้วยเบอร์โทร หรือ รหัสจาก QR Code (BANRAO_USER:<account_id>)
+    router.post('/find-user', async (req, res) => {
+        const { keyword, my_account_id } = req.body;
+        if (!keyword) return res.status(400).json({ success: false, message: 'กรุณาระบุเบอร์โทรหรือสแกน QR' });
+
+        try {
+            const raw = String(keyword).trim();
+            const isQr = raw.startsWith('BANRAO_USER:');
+            const searchVal = isQr ? raw.replace('BANRAO_USER:', '').trim() : raw.replace(/[^0-9]/g, '');
+
+            const result = await pgPool.query(
+                `SELECT a.account_id, a.username_phone,
+                        COALESCE(NULLIF(TRIM(CONCAT(p.first_name, ' ', p.last_name)), ''), p.nickname, 'ผู้ใช้งาน') AS full_name,
+                        v.village_name, v.village_no
+                 FROM user_accounts a
+                 LEFT JOIN user_profiles p ON p.profile_id = a.profile_id
+                 LEFT JOIN villages v ON v.village_id = a.village_id
+                 WHERE a.account_id::text <> $1
+                   AND (${isQr ? 'a.account_id::text = $2' : 'a.username_phone = $2'})
+                 LIMIT 1`,
+                [String(my_account_id || ''), searchVal]
+            );
+
+            if (result.rows.length === 0) {
+                return res.json({ success: false, message: 'ไม่พบผู้ใช้งานนี้ในระบบ' });
+            }
+            res.json({ success: true, user: result.rows[0] });
+        } catch (err) {
+            res.status(500).json({ success: false, message: err.message });
+        }
+    });
+
     return router;
 };
