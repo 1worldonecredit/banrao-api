@@ -3,7 +3,7 @@ const express = require('express');
 module.exports = function createChatRouter(pgPool) {
     const router = express.Router();
 
-    // 1. ซิงก์กรุ๊ปหมู่บ้านอัตโนมัติ (สร้างกรุ๊ปชื่อหมู่บ้าน + ผู้ใหญ่บ้านเป็น ADMIN + ดึงลูกบ้านทุกคนเข้ากรุ๊ป)
+    // 1. ซิงก์กรุ๊ปหมู่บ้านอัตโนมัติ
     router.post('/sync-village-group', async (req, res) => {
         const { account_id } = req.body;
         if (!account_id) return res.status(400).json({ success: false, message: 'Missing account_id' });
@@ -53,7 +53,7 @@ module.exports = function createChatRouter(pgPool) {
         }
     });
 
-    // 2. ดึงรายการห้องแชททั้งหมดของผู้ใช้
+    // 2. ดึงรายการห้องแชททั้งหมด + รูปโปรไฟล์ทุกคนจาก citizen_profiles_media
     router.get('/rooms', async (req, res) => {
         const { account_id } = req.query;
         if (!account_id) return res.status(400).json({ success: false, message: 'Missing account_id' });
@@ -61,7 +61,13 @@ module.exports = function createChatRouter(pgPool) {
         try {
             const result = await pgPool.query(
                 `SELECT
-                    r.room_id, r.room_type, r.room_name, r.room_avatar, r.village_id,
+                    r.room_id, r.room_type, r.room_name, r.village_id,
+                    COALESCE(
+                      r.room_avatar,
+                      (SELECT vm.image_url FROM village_media vm
+                       WHERE vm.village_id::text = r.village_id::text
+                       ORDER BY vm.created_at DESC NULLS LAST LIMIT 1)
+                    ) AS room_avatar,
                     r.last_message_text, r.last_message_at,
                     m.member_role, m.is_pinned, m.is_muted, m.last_read_at,
                     (SELECT COUNT(*)::int FROM chat_room_members cm WHERE cm.room_id = r.room_id AND cm.is_active = true) AS member_count,
@@ -71,11 +77,15 @@ module.exports = function createChatRouter(pgPool) {
                        AND msg.created_at > COALESCE(m.last_read_at, '1970-01-01')) AS unread_count,
                     other_acc.account_id AS peer_account_id,
                     COALESCE(NULLIF(TRIM(CONCAT(other_acc.first_name, ' ', other_acc.last_name)), ''), other_acc.nickname, 'ผู้ใช้งาน') AS peer_name,
-                    NULL::text AS peer_avatar
+                    other_acc.avatar_url AS peer_avatar
                  FROM chat_room_members m
                  JOIN chat_rooms r ON r.room_id = m.room_id
                  LEFT JOIN LATERAL (
-                    SELECT a.account_id, p.first_name, p.last_name, p.nickname
+                    SELECT a.account_id, p.first_name, p.last_name, p.nickname,
+                           (SELECT cpm.image_url FROM citizen_profiles_media cpm
+                            WHERE cpm.profile_id = a.profile_id
+                            ORDER BY COALESCE(cpm.is_active, false) DESC, cpm.uploaded_at DESC NULLS LAST
+                            LIMIT 1) AS avatar_url
                     FROM chat_room_members om
                     JOIN user_accounts a ON a.account_id::text = om.account_id
                     LEFT JOIN user_profiles p ON p.profile_id = a.profile_id
@@ -93,7 +103,7 @@ module.exports = function createChatRouter(pgPool) {
         }
     });
 
-    // 3. เปิดแชทเดี่ยว 1-ต่อ-1
+    // 3. เปิดแชทเดี่ยว 1-ต่อ-1 (ส่งชื่อ + รูปคู่สนทนากลับไปเลย ไม่ขึ้นคำว่า "ผู้ใช้งาน")
     router.post('/direct', async (req, res) => {
         const { my_account_id, target_account_id } = req.body;
         if (!my_account_id || !target_account_id) {
@@ -101,6 +111,21 @@ module.exports = function createChatRouter(pgPool) {
         }
 
         try {
+            const peerRes = await pgPool.query(
+                `SELECT a.account_id,
+                        COALESCE(NULLIF(TRIM(CONCAT(p.first_name, ' ', p.last_name)), ''), p.nickname, 'ผู้ใช้งาน') AS peer_name,
+                        (SELECT cpm.image_url FROM citizen_profiles_media cpm
+                         WHERE cpm.profile_id = a.profile_id
+                         ORDER BY COALESCE(cpm.is_active, false) DESC, cpm.uploaded_at DESC NULLS LAST
+                         LIMIT 1) AS peer_avatar
+                 FROM user_accounts a
+                 LEFT JOIN user_profiles p ON p.profile_id = a.profile_id
+                 WHERE a.account_id::text = $1
+                 LIMIT 1`,
+                [String(target_account_id)]
+            );
+            const peer = peerRes.rows[0] || {};
+
             const existing = await pgPool.query(
                 `SELECT r.* FROM chat_rooms r
                  JOIN chat_room_members m1 ON m1.room_id = r.room_id AND m1.account_id = $1
@@ -109,29 +134,40 @@ module.exports = function createChatRouter(pgPool) {
                  LIMIT 1`,
                 [String(my_account_id), String(target_account_id)]
             );
+
+            let room;
             if (existing.rows.length > 0) {
-                return res.json({ success: true, room: existing.rows[0] });
+                room = existing.rows[0];
+            } else {
+                const newRoom = await pgPool.query(
+                    `INSERT INTO chat_rooms (room_type, created_by) VALUES ('DIRECT', $1) RETURNING *`,
+                    [String(my_account_id)]
+                );
+                room = newRoom.rows[0];
+
+                await pgPool.query(
+                    `INSERT INTO chat_room_members (room_id, account_id, member_role)
+                     VALUES ($1, $2, 'MEMBER'), ($1, $3, 'MEMBER')
+                     ON CONFLICT DO NOTHING`,
+                    [room.room_id, String(my_account_id), String(target_account_id)]
+                );
             }
 
-            const newRoom = await pgPool.query(
-                `INSERT INTO chat_rooms (room_type, created_by) VALUES ('DIRECT', $1) RETURNING *`,
-                [String(my_account_id)]
-            );
-            const room = newRoom.rows[0];
-
-            await pgPool.query(
-                `INSERT INTO chat_room_members (room_id, account_id, member_role)
-                 VALUES ($1, $2, 'MEMBER'), ($1, $3, 'MEMBER')
-                 ON CONFLICT DO NOTHING`,
-                [room.room_id, String(my_account_id), String(target_account_id)]
-            );
-            res.json({ success: true, room });
+            res.json({
+                success: true,
+                room: {
+                    ...room,
+                    peer_account_id: peer.account_id || target_account_id,
+                    peer_name: peer.peer_name || 'ผู้ใช้งาน',
+                    peer_avatar: peer.peer_avatar || null
+                }
+            });
         } catch (err) {
             res.status(500).json({ success: false, message: err.message });
         }
     });
 
-    // 4. ดึงข้อความในห้องแชท (รองรับ after_id รีเฟรชไว + ส่งสถานะการอ่าน ✓✓)
+    // 4. ดึงข้อความในห้องแชท + รูปโปรไฟล์ผู้ส่ง + สถานะการอ่าน ✓✓
     router.get('/rooms/:roomId/messages', async (req, res) => {
         const { roomId } = req.params;
         const { account_id, after_id = 0, limit = 80 } = req.query;
@@ -143,7 +179,10 @@ module.exports = function createChatRouter(pgPool) {
                     msg.message_id, msg.room_id, msg.sender_account_id, msg.message_type,
                     msg.content, msg.media_urls, msg.reply_to_id, msg.created_at,
                     COALESCE(NULLIF(TRIM(CONCAT(p.first_name, ' ', p.last_name)), ''), p.nickname, 'สมาชิก') AS sender_name,
-                    NULL::text AS sender_avatar
+                    (SELECT cpm.image_url FROM citizen_profiles_media cpm
+                     WHERE cpm.profile_id = a.profile_id
+                     ORDER BY COALESCE(cpm.is_active, false) DESC, cpm.uploaded_at DESC NULLS LAST
+                     LIMIT 1) AS sender_avatar
                  FROM chat_messages msg
                  LEFT JOIN user_accounts a ON a.account_id::text = msg.sender_account_id
                  LEFT JOIN user_profiles p ON p.profile_id = a.profile_id
@@ -177,7 +216,7 @@ module.exports = function createChatRouter(pgPool) {
         }
     });
 
-    // 5. ส่งข้อความ (รองรับ TEXT / IMAGE_GROUP สูงสุด 20 รูป / VIDEO / AUDIO)
+    // 5. ส่งข้อความ
     router.post('/rooms/:roomId/messages', async (req, res) => {
         const { roomId } = req.params;
         const { sender_account_id, message_type = 'TEXT', content = '', media_urls = [] } = req.body;
@@ -215,31 +254,7 @@ module.exports = function createChatRouter(pgPool) {
         }
     });
 
-    // 6. ค้นหาคนในหมู่บ้านเพื่อเริ่มแชทใหม่
-    router.get('/contacts', async (req, res) => {
-        const { account_id, q = '' } = req.query;
-        try {
-            const keyword = `%${String(q).trim()}%`;
-            const result = await pgPool.query(
-                `SELECT a.account_id, p.first_name, p.last_name, p.nickname, a.username_phone AS phone_number
-                 FROM user_accounts a
-                 LEFT JOIN user_profiles p ON p.profile_id = a.profile_id
-                 WHERE a.account_id::text <> $1
-                   AND (
-                     a.village_id = (SELECT village_id FROM user_accounts WHERE account_id::text = $1 LIMIT 1)
-                     OR ($2 <> '%%' AND (p.first_name ILIKE $2 OR p.last_name ILIKE $2 OR p.nickname ILIKE $2 OR a.username_phone ILIKE $2))
-                   )
-                 ORDER BY p.first_name ASC NULLS LAST
-                 LIMIT 50`,
-                [String(account_id || ''), keyword]
-            );
-            res.json({ success: true, data: result.rows });
-        } catch (err) {
-            res.status(500).json({ success: false, message: err.message });
-        }
-    });
-
-    // 7. ค้นหาเพื่อนด้วยเบอร์โทร หรือ รหัสจาก QR Code (BANRAO_USER:<account_id>)
+    // 6. ค้นหาเพื่อนด้วยเบอร์โทร หรือ QR Code + รูปโปรไฟล์
     router.post('/find-user', async (req, res) => {
         const { keyword, my_account_id } = req.body;
         if (!keyword) return res.status(400).json({ success: false, message: 'กรุณาระบุเบอร์โทรหรือสแกน QR' });
@@ -252,7 +267,11 @@ module.exports = function createChatRouter(pgPool) {
             const result = await pgPool.query(
                 `SELECT a.account_id, a.username_phone,
                         COALESCE(NULLIF(TRIM(CONCAT(p.first_name, ' ', p.last_name)), ''), p.nickname, 'ผู้ใช้งาน') AS full_name,
-                        v.village_name, v.village_no
+                        v.village_name, v.village_no,
+                        (SELECT cpm.image_url FROM citizen_profiles_media cpm
+                         WHERE cpm.profile_id = a.profile_id
+                         ORDER BY COALESCE(cpm.is_active, false) DESC, cpm.uploaded_at DESC NULLS LAST
+                         LIMIT 1) AS avatar_url
                  FROM user_accounts a
                  LEFT JOIN user_profiles p ON p.profile_id = a.profile_id
                  LEFT JOIN villages v ON v.village_id = a.village_id
