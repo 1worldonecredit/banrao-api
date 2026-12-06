@@ -290,5 +290,37 @@ module.exports = function createChatRouter(pgPool) {
         }
     });
 
+    // 7. ดึงรายชื่อสมาชิกทั้งหมดในหมู่บ้านเดียวกัน + รูปโปรไฟล์
+    router.get('/village-members', async (req, res) => {
+        const { account_id } = req.query;
+        if (!account_id) return res.status(400).json({ success: false, message: 'Missing account_id' });
+
+        try {
+            const result = await pgPool.query(
+                `SELECT
+                    a.account_id,
+                    COALESCE(NULLIF(TRIM(CONCAT(p.first_name, ' ', p.last_name)), ''), p.nickname, 'สมาชิก') AS full_name,
+                    p.house_no,
+                    (v.headman_account_id::text = a.account_id::text) AS is_headman,
+                    (SELECT cpm.image_url FROM citizen_profiles_media cpm
+                     WHERE cpm.profile_id = a.profile_id
+                     ORDER BY COALESCE(cpm.is_active, false) DESC, cpm.uploaded_at DESC NULLS LAST
+                     LIMIT 1) AS avatar_url
+                 FROM user_accounts a
+                 LEFT JOIN user_profiles p ON p.profile_id = a.profile_id
+                 LEFT JOIN villages v ON v.village_id = a.village_id
+                 WHERE a.village_id = (SELECT village_id FROM user_accounts WHERE account_id::text = $1 LIMIT 1)
+                   AND a.village_id IS NOT NULL
+                   AND a.account_id::text <> $1
+                 ORDER BY (v.headman_account_id::text = a.account_id::text) DESC, p.first_name ASC NULLS LAST`,
+                [String(account_id)]
+            );
+            res.json({ success: true, data: result.rows });
+        } catch (err) {
+            console.error('Get Village Members Error:', err);
+            res.status(500).json({ success: false, message: err.message });
+        }
+    });
+
     return router;
 };
