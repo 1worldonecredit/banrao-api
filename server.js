@@ -1671,27 +1671,31 @@ app.get('/api/menus', async (req, res) => {
     client.release();
   }
 });
-
 app.post('/api/manage-menu', async (req, res) => {
-  // 1. เรียกใช้งาน client จาก pgPool
-  const client = await pgPool.connect(); 
-  
+  const client = await pgPool.connect();
   try {
-    const { menu_id, menu_name, icon_name, route_path, group_id, selected_roles } = req.body;
+    const {
+      menu_id, menu_name, icon_name, route_path, group_id,
+      selected_roles, visibility_rule, required_committee_type
+    } = req.body;
     const rolesJson = JSON.stringify(selected_roles || []);
+    const visRule = visibility_rule || 'MATRIX';
+    const reqComm = required_committee_type || null;
     let result;
 
     if (menu_id) {
-      // 2. เปลี่ยน pool.query เป็น client.query
-      result = await client.query( 
-        `UPDATE sys_menus SET menu_name = $1, icon_name = $2, route_path = $3, group_id = $4, selected_roles = $5 WHERE menu_id = $6 RETURNING *`,
-        [menu_name, icon_name, route_path, group_id, rolesJson, menu_id]
+      result = await client.query(
+        `UPDATE sys_menus
+         SET menu_name = $1, icon_name = $2, route_path = $3, group_id = $4,
+             selected_roles = $5, visibility_rule = $6, required_committee_type = $7
+         WHERE menu_id = $8 RETURNING *`,
+        [menu_name, icon_name, route_path, group_id, rolesJson, visRule, reqComm, menu_id]
       );
     } else {
-      // 2. เปลี่ยน pool.query เป็น client.query
       result = await client.query(
-        `INSERT INTO sys_menus (menu_name, icon_name, route_path, group_id, selected_roles, display_order) VALUES ($1, $2, $3, $4, $5, 99) RETURNING *`,
-        [menu_name, icon_name, route_path, group_id, rolesJson]
+        `INSERT INTO sys_menus (menu_name, icon_name, route_path, group_id, selected_roles, visibility_rule, required_committee_type, display_order)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 99) RETURNING *`,
+        [menu_name, icon_name, route_path, group_id, rolesJson, visRule, reqComm]
       );
     }
     res.json({ success: true, data: result.rows[0] });
@@ -1699,8 +1703,40 @@ app.post('/api/manage-menu', async (req, res) => {
     console.error("Manage Menu Error:", err);
     res.status(500).json({ success: false, message: "บันทึกไม่ได้" });
   } finally {
-    // 3. อย่าลืมคืน connection
-    client.release(); 
+    client.release();
+  }
+});
+
+app.put('/api/menus/:id', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, path, icon, group_id, selected_roles, visibility_rule, required_committee_type } = req.body;
+    const result = await pgPool.query(
+      `UPDATE sys_menus
+       SET menu_name = COALESCE($1, menu_name),
+           route_path = COALESCE($2, route_path),
+           icon_name = COALESCE($3, icon_name),
+           group_id = COALESCE($4, group_id),
+           selected_roles = COALESCE($5, selected_roles),
+           visibility_rule = COALESCE($6, visibility_rule),
+           required_committee_type = $7
+       WHERE menu_id = $8
+       RETURNING *`,
+      [
+        name || null,
+        path || null,
+        icon || null,
+        group_id || null,
+        selected_roles ? JSON.stringify(selected_roles) : null,
+        visibility_rule || null,
+        required_committee_type !== undefined ? (required_committee_type || null) : null,
+        id
+      ]
+    );
+    res.json({ success: true, data: result.rows[0] });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ success: false, message: "อัปเดตไม่ได้" });
   }
 });
 
@@ -2448,9 +2484,22 @@ app.post('/api/login', async (req, res) => {
     }
 });
 
+// ตัวช่วยแปลง selected_roles ให้เป็น Array เสมอ (รองรับทั้ง JSONB และ TEXT)
+function parseSelectedRoles(raw) {
+    if (Array.isArray(raw)) return raw.map((x) => String(x).trim()).filter(Boolean);
+    if (typeof raw === 'string' && raw.trim()) {
+        try {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) return parsed.map((x) => String(x).trim()).filter(Boolean);
+        } catch (_) {
+            return raw.split(',').map((x) => x.trim()).filter(Boolean);
+        }
+    }
+    return [];
+}
 
 // ==========================================
-// 🌟 API ดึงเมนู Sidebar แบบ Dynamic ตามสิทธิ์จริง + เช็ก Wallet + ผังคณะกรรมการจริงของหมู่บ้าน
+// 🌟 API ดึงเมนู Sidebar แบบ Dynamic ตามสิทธิ์จริง (ยึด resolveUserSecurityContext เดียวกับ /api/login)
 // ==========================================
 app.get('/api/sidebar-menus/:accountId', async (req, res) => {
     const decoded = verifyRequestJwt(req);
@@ -2472,7 +2521,7 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
 
         const ctx = secCheck.context;
 
-        // 1. เช็กสถานะจริงแบบเรียลไทม์ (แยก try/catch กันพังทีละตัว + ใช้ ::text ป้องกัน type mismatch)
+        // 1. เช็กสถานะจริงแบบเรียลไทม์
         let hasWallet = false;
         let hasShop = false;
         const activeCommitteeTypes = new Set();
@@ -2481,7 +2530,6 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
 
         if (!ctx.is_super_admin) {
             try {
-              
                 const walletRes = await client.query(`
                     SELECT 1 FROM wallets
                     WHERE (account_id::text = $1 OR owner_id::text = $1)
@@ -2492,6 +2540,7 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
             } catch (e) {
                 console.error('Check wallet error:', e.message);
             }
+
             try {
                 const shopRes = await client.query(`
                     SELECT 1 FROM shops s
@@ -2507,6 +2556,7 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
             } catch (e) {
                 console.error('Check shop error:', e.message);
             }
+
             if (ctx.village_id) {
                 try {
                     const commRes = await client.query(`
@@ -2521,6 +2571,7 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
                     console.error('Check community_committees error:', e.message);
                 }
 
+                // รองรับข้อมูลผังเก่าใน village_committees (ถ้ามี)
                 try {
                     const posRes = await client.query(`
                         SELECT
@@ -2554,27 +2605,40 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
                 }
             }
 
-            // ผู้ใหญ่บ้านประจำหมู่บ้าน ต้องเห็นเมนูพื้นฐานทั้งหมด (ข้อ 1-5) และทุกเมนูที่ติ๊กสิทธิ์ 'ผู้ใหญ่บ้าน'
-            const isHeadman =
-                (Array.isArray(ctx.role_templates) && ctx.role_templates.some((r) => String(r).includes('ผู้ใหญ่บ้าน'))) ||
-                String(ctx.role_name || '').includes('ผู้ใหญ่บ้าน') ||
-                String(ctx.tier_code || '').toUpperCase().includes('HEADMAN') ||
-                Boolean(ctx.is_headman);
+            // เติมผัง WATER ก่อน (เพื่อให้ผู้ใหญ่บ้านได้รับสิทธิ์ในผังประปาด้วย)
+            if (ctx.village_modules?.water) {
+                activeCommitteeTypes.add('WATER');
+            }
+
+            // ดึงตำแหน่งที่อนุมัติแล้วจาก ctx.positions (แหล่งเดียวกับ /api/login 100%)
+            for (const p of (ctx.positions || [])) {
+                const posName = String(p.display_position_name || '').trim();
+                const typeCode = String(p.committee_type_code || '').trim().toUpperCase();
+                if (posName) {
+                    allUserPositions.add(posName);
+                    if (typeCode) {
+                        activeCommitteeTypes.add(typeCode);
+                        if (!userPositionsByType.has(typeCode)) {
+                            userPositionsByType.set(typeCode, new Set());
+                        }
+                        userPositionsByType.get(typeCode).add(posName);
+                    }
+                }
+            }
+
+            // ผู้ใหญ่บ้านประจำหมู่บ้าน (เช็กตรงจาก ctx.is_headman ของ /api/login)
+            const isHeadman = Boolean(ctx.is_headman) ||
+                (Array.isArray(ctx.role_templates) && ctx.role_templates.includes('VILLAGE_HEADMAN'));
 
             if (isHeadman) {
                 allUserPositions.add('ผู้ใหญ่บ้าน');
                 activeCommitteeTypes.add('LEADER');
-                // ใส่สิทธิ์ 'ผู้ใหญ่บ้าน' ให้ทุกผังที่หมู่บ้านเปิดใช้งาน (ทั้ง LEADER, WATER ฯลฯ)
                 for (const commCode of activeCommitteeTypes) {
                     if (!userPositionsByType.has(commCode)) {
                         userPositionsByType.set(commCode, new Set());
                     }
                     userPositionsByType.get(commCode).add('ผู้ใหญ่บ้าน');
                 }
-            }
-
-            if (ctx.village_modules?.water) {
-                activeCommitteeTypes.add('WATER');
             }
         }
 
@@ -2667,10 +2731,7 @@ app.get('/api/sidebar-menus/:accountId', async (req, res) => {
                 } else if (rule === 'COMMITTEE_ROLE') {
                     if (reqCommType && !activeCommitteeTypes.has(reqCommType)) continue;
 
-                    const allowedRoles = Array.isArray(r.selected_roles)
-                        ? r.selected_roles.map((x) => String(x).trim())
-                        : [];
-
+                    const allowedRoles = parseSelectedRoles(r.selected_roles);
                     const positionsInTargetComm = reqCommType
                         ? (userPositionsByType.get(reqCommType) || new Set())
                         : allUserPositions;
