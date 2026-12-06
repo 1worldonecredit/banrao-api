@@ -6292,34 +6292,57 @@ app.patch('/api/admin/frontend-menu-groups/:id/toggle', async (req, res) => {
         res.status(500).json({ success: false, message: err.message });
     }
 });
-
-// 5. เพิ่มเมนูย่อยใหม่ (ระบุ app_code ได้)
+JavaScript
+// เพิ่มเมนูย่อยใหม่ (รองรับ visibility_rule และ required_committee_type)
 app.post('/api/admin/frontend-menus', async (req, res) => {
-    const { app_code, group_id, menu_name, route_path, icon_name, display_order, is_active, selected_roles } = req.body;
-    if (!app_code || !group_id || !menu_name || !route_path) {
-        return res.status(400).json({ success: false, message: 'กรุณากรอกข้อมูลให้ครบถ้วน (แอป, กรุ๊ปเมนู, ชื่อเมนู, เส้นทาง)' });
+    const {
+        app_code, group_id, menu_name, route_path, icon_name,
+        display_order, is_active, selected_roles,
+        visibility_rule, required_committee_type
+    } = req.body;
+
+    if (!menu_name || !route_path) {
+        return res.status(400).json({ success: false, message: 'กรุณาระบุชื่อเมนูและเส้นทาง (Route Path)' });
     }
+
     try {
-        const cleanPath = route_path.trim();
-        const rolesJson = JSON.stringify(Array.isArray(selected_roles) ? selected_roles : []);
         const result = await pgPool.query(
-            `INSERT INTO sys_menus (app_code, group_id, menu_name, route_path, path, icon_name, display_order, is_active, selected_roles)
-             VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8::jsonb)
+            `INSERT INTO sys_menus (
+                app_code, group_id, menu_name, route_path, path, icon_name,
+                display_order, is_active, selected_roles, visibility_rule, required_committee_type
+             )
+             VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9, $10)
              RETURNING *`,
-            [app_code.trim().toUpperCase(), Number(group_id), menu_name.trim(), cleanPath, icon_name || 'Activity', Number(display_order) || 1, is_active !== false, rolesJson]
+            [
+                (app_code || 'BANRAO_WEB').trim().toUpperCase(),
+                group_id || null,
+                menu_name.trim(),
+                route_path.trim(),
+                (icon_name || 'Activity').trim(),
+                Number(display_order) || 1,
+                is_active !== false,
+                JSON.stringify(Array.isArray(selected_roles) ? selected_roles : []),
+                (visibility_rule || 'MATRIX').trim().toUpperCase(),
+                required_committee_type ? String(required_committee_type).trim().toUpperCase() : null
+            ]
         );
-        res.json({ success: true, message: 'เพิ่มเมนูย่อยเรียบร้อยแล้ว', data: result.rows[0] });
+        res.json({ success: true, message: 'เพิ่มเมนูเรียบร้อยแล้ว', data: result.rows[0] });
     } catch (err) {
+        console.error('Create Frontend Menu Error:', err);
         res.status(500).json({ success: false, message: err.message });
     }
 });
 
-// 6. แก้ไขเมนูย่อย
+
+// แก้ไขเมนูย่อย (รองรับ visibility_rule และ required_committee_type)
 app.put('/api/admin/frontend-menus/:id', async (req, res) => {
-    const { app_code, group_id, menu_name, route_path, icon_name, display_order, is_active, selected_roles } = req.body;
+    const {
+        app_code, group_id, menu_name, route_path, icon_name,
+        display_order, is_active, selected_roles,
+        visibility_rule, required_committee_type
+    } = req.body;
+
     try {
-        const cleanPath = route_path.trim();
-        const rolesJson = JSON.stringify(Array.isArray(selected_roles) ? selected_roles : []);
         const result = await pgPool.query(
             `UPDATE sys_menus
              SET app_code = $1,
@@ -6330,16 +6353,32 @@ app.put('/api/admin/frontend-menus/:id', async (req, res) => {
                  icon_name = $5,
                  display_order = $6,
                  is_active = $7,
-                 selected_roles = $8::jsonb
-             WHERE menu_id = $9
+                 selected_roles = $8,
+                 visibility_rule = $9,
+                 required_committee_type = $10
+             WHERE menu_id = $11
              RETURNING *`,
-            [app_code.trim().toUpperCase(), Number(group_id), menu_name.trim(), cleanPath, icon_name || 'Activity', Number(display_order) || 1, is_active !== false, rolesJson, req.params.id]
+            [
+                (app_code || 'BANRAO_WEB').trim().toUpperCase(),
+                group_id || null,
+                menu_name.trim(),
+                route_path.trim(),
+                (icon_name || 'Activity').trim(),
+                Number(display_order) || 1,
+                is_active !== false,
+                JSON.stringify(Array.isArray(selected_roles) ? selected_roles : []),
+                (visibility_rule || 'MATRIX').trim().toUpperCase(),
+                required_committee_type ? String(required_committee_type).trim().toUpperCase() : null,
+                req.params.id
+            ]
         );
         res.json({ success: true, message: 'อัปเดตเมนูเรียบร้อยแล้ว', data: result.rows[0] });
     } catch (err) {
+        console.error('Update Frontend Menu Error:', err);
         res.status(500).json({ success: false, message: err.message });
     }
 });
+
 
 // 7. เปิด-ปิดสถานะเมนูย่อย (Soft Delete — ไม่ลบข้อมูลจริง)
 app.patch('/api/admin/frontend-menus/:id/toggle', async (req, res) => {
