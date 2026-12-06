@@ -17980,27 +17980,45 @@ app.get('/api/public/welcome-config', async (req, res) => {
         res.status(500).json({ success: false, message: err.message });
     }
 });
-
-// 2. หน้าบ้านดึงสคริปต์คำพูด AI Cyrus ตามรหัสหน้า (เช่น REGISTER_VILLAGE)
+// =========================================================================
+// 🔊 API สคริปต์เสียง AI Cyrus (ดึงตามหน้า + แก้ไขจากหลังบ้าน)
+// =========================================================================
 app.get('/api/public/cyrus-scripts/:pageCode', async (req, res) => {
     try {
         const pageCode = String(req.params.pageCode || '').trim().toUpperCase();
-        const result = await pgPool.query(`
-            SELECT step_key, speech_text, speech_rate
-            FROM sys_cyrus_scripts
-            WHERE page_code = $1 AND is_active = true
-        `, [pageCode]);
-
-        const scriptsMap = {};
-        for (const row of result.rows) {
-            scriptsMap[row.step_key] = {
-                text: row.speech_text,
-                rate: Number(row.speech_rate) || 1.10
-            };
-        }
-        res.json({ success: true, data: scriptsMap });
+        const result = await pgPool.query(
+            `SELECT script_id, page_code, step_key, step_label, speech_text, speech_rate, is_active
+             FROM sys_cyrus_scripts
+             WHERE page_code = $1 AND COALESCE(is_active, true) = true
+             ORDER BY script_id ASC`,
+            [pageCode]
+        );
+        res.json({ success: true, data: result.rows });
     } catch (err) {
         console.error('Get Cyrus Scripts Error:', err);
+        res.status(500).json({ success: false, message: err.message, data: [] });
+    }
+});
+
+app.put('/api/admin/cyrus-scripts/:id', async (req, res) => {
+    try {
+        const { id } = req.params;
+        const { speech_text, speech_rate } = req.body;
+        const result = await pgPool.query(
+            `UPDATE sys_cyrus_scripts
+             SET speech_text = $1,
+                 speech_rate = COALESCE($2, speech_rate),
+                 updated_at = NOW()
+             WHERE script_id = $3
+             RETURNING *`,
+            [String(speech_text || '').trim(), speech_rate ? Number(speech_rate) : 1.1, id]
+        );
+        if (result.rows.length === 0) {
+            return res.status(404).json({ success: false, message: 'ไม่พบสคริปต์นี้' });
+        }
+        res.json({ success: true, data: result.rows[0] });
+    } catch (err) {
+        console.error('Update Cyrus Script Error:', err);
         res.status(500).json({ success: false, message: err.message });
     }
 });
