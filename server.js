@@ -14981,7 +14981,7 @@ app.post('/api/shops/apply', async (req, res) => {
                 lat, lng, phone, tax_id, branch_name, vat_registered,
                 has_dine_in, has_delivery, status
              )
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,'PENDING')
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,'APPROVED')
              RETURNING *`,
             [
                 owner_account_id, targetWalletId, Number(shop_type_id), String(shop_name).trim(),
