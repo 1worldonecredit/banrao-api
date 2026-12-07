@@ -16129,6 +16129,7 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
     const {
         shop_id,
         buyer_account_id,
+        promoter_account_id = null,
         fulfillment_type = 'DELIVERY',
         delivery_address,
         delivery_lat,
@@ -16167,10 +16168,12 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
         const buyerName = buyerRes.rows[0]?.full_name || buyerRes.rows[0]?.username_phone || 'ลูกค้า Banrao';
         const buyerPhone = buyerRes.rows[0]?.username_phone || '';
 
-        // 3) ดึงราคาสินค้าจริงจากฐานข้อมูล (ป้องกันการแก้ราคาฝั่งหน้าบ้าน)
+        // 3) ดึงราคาสินค้าจริง + ค่าการตลาดจากฐานข้อมูล
         const itemIds = items.map((i) => i.item_id);
         const menuRes = await client.query(
-            `SELECT item_id, item_name, price, is_available
+            `SELECT item_id, item_name, price, is_available,
+                    COALESCE(marketing_fee, 0) AS marketing_fee,
+                    COALESCE(marketing_fee_type, 'BAHT') AS marketing_fee_type
              FROM shop_menu_items
              WHERE shop_id = $1 AND item_id = ANY($2::uuid[])`,
             [shop_id, itemIds]
@@ -16178,7 +16181,9 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
         const menuMap = new Map(menuRes.rows.map((m) => [m.item_id, m]));
 
         let subtotalAmount = 0;
+        let affiliateFeeAmount = 0;
         const verifiedItems = [];
+
         for (const reqItem of items) {
             const dbItem = menuMap.get(reqItem.item_id);
             const qty = Math.max(1, parseInt(reqItem.quantity, 10) || 1);
@@ -16188,6 +16193,20 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
             const unitPrice = Number(dbItem.price);
             const lineTotal = Number((unitPrice * qty).toFixed(2));
             subtotalAmount += lineTotal;
+
+            // คำนวณส่วนค่าการตลาดที่เจ้าของสินค้าบวกไว้ (แยกคนละส่วนกับ GP)
+            const rawFee = Number(dbItem.marketing_fee || 0);
+            let lineMarketingFee = 0;
+            if (rawFee > 0) {
+                lineMarketingFee =
+                    dbItem.marketing_fee_type === 'PERCENT'
+                        ? Number(((lineTotal * rawFee) / 100).toFixed(2))
+                        : Number((rawFee * qty).toFixed(2));
+                if (lineMarketingFee > lineTotal) lineMarketingFee = lineTotal;
+            }
+            // หักส่วนค่าการตลาดออกจากฐานคำนวณ GP เสมอ (หากมีนักรีวิวจะจ่ายให้นักรีวิว หากขายตรงส่วนนี้ไม่ถูกคิด GP)
+            affiliateFeeAmount += lineMarketingFee;
+
             verifiedItems.push({
                 item_id: dbItem.item_id,
                 item_name: dbItem.item_name,
@@ -16197,6 +16216,10 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
             });
         }
         subtotalAmount = Number(subtotalAmount.toFixed(2));
+        affiliateFeeAmount = Number(affiliateFeeAmount.toFixed(2));
+
+        // ฐานคำนวณ GP = ยอดขายรวม - ค่าการตลาด (แยกส่วนกันชัดเจน)
+        const gpBaseAmount = Number(Math.max(0, subtotalAmount - affiliateFeeAmount).toFixed(2));
 
         // 4) ดึงค่าบริการกลางและคำนวณระยะทาง/ค่าส่ง/เวลาเดินทาง/ค่า GP
         const feeRes = await client.query(
@@ -16241,11 +16264,16 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
         const buyerServiceFee = Number(fee.buyer_service_fee || 0);
         const totalAmount = Number((subtotalAmount + deliveryFee + buyerServiceFee).toFixed(2));
 
-        const gpPercent = Number(fee.gp_percent || 0);
+       const gpPercent = Number(fee.gp_percent || 0);
         const systemFeePercent = Number(fee.system_fee_percent || 0);
-        const gpAmount = Number(((subtotalAmount * gpPercent) / 100).toFixed(2));
-        const systemFeeAmount = Number(((subtotalAmount * systemFeePercent) / 100).toFixed(2));
-        const merchantNetAmount = Number((subtotalAmount - gpAmount - systemFeeAmount).toFixed(2));
+        // คิด GP และค่าบริการระบบจากฐานที่ลบค่าการตลาดออกแล้วเท่านั้น
+        const gpAmount = Number(((gpBaseAmount * gpPercent) / 100).toFixed(2));
+        const systemFeeAmount = Number(((gpBaseAmount * systemFeePercent) / 100).toFixed(2));
+        // ถ้ามีนักรีวิว (promoter_account_id) ยอดร้านค้าจะหักค่าการตลาดไปจ่ายนักรีวิว / ถ้าขายตรงร้านรับส่วนต่างคืนเต็ม (ไม่โดน GP ซ้ำ)
+        const payableAffiliateFee = promoter_account_id ? affiliateFeeAmount : 0;
+        const merchantNetAmount = Number(
+            Math.max(0, subtotalAmount - payableAffiliateFee - gpAmount - systemFeeAmount).toFixed(2)
+        );
         const riderFeePercent = Number(fee.rider_fee_percent || 0);
         const riderNetAmount = Number((deliveryFee * (1 - riderFeePercent / 100)).toFixed(2));
 
@@ -16310,7 +16338,8 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
                 gp_percent, gp_amount, system_fee_percent, system_fee_amount,
                 merchant_net_amount, rider_net_amount,
                 escrow_status, wallet_tx_ref, status,
-                accept_deadline_at, prep_minutes, pack_minutes, estimated_travel_minutes
+                accept_deadline_at, prep_minutes, pack_minutes, estimated_travel_minutes,
+                promoter_account_id, affiliate_fee_amount, gp_base_amount
             ) VALUES (
                 $1, $2, $3, $4,
                 $5, $6, $7, $8,
@@ -16320,7 +16349,8 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
                 $16, $17, $18, $19,
                 $20, $21,
                 'HELD', $22, 'PENDING',
-                NOW() + ($23 || ' minutes')::interval, $24, $25, $26
+                NOW() + ($23 || ' minutes')::interval, $24, $25, $26,
+                $27, $28, $29
             ) RETURNING *`,
             [
                 orderNo, shop_id, buyer_account_id, fulfillment_type,
@@ -16329,7 +16359,8 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
                 subtotalAmount, deliveryFee, buyerServiceFee, totalAmount,
                 gpPercent, gpAmount, systemFeePercent, systemFeeAmount,
                 merchantNetAmount, riderNetAmount,
-                walletTxRef, String(slaAcceptMin), slaPrepMin, slaPackMin, estimatedTravelMinutes
+                walletTxRef, String(slaAcceptMin), slaPrepMin, slaPackMin, estimatedTravelMinutes,
+                promoter_account_id || null, payableAffiliateFee, gpBaseAmount
             ]
         );
         const order = orderIns.rows[0];
@@ -18217,6 +18248,9 @@ app.use('/api/chat', createChatRouter(pgPool));
 
 const affiliateShopRoutes = require("./routes/affiliateShopRoutes");
 app.use("/api", affiliateShopRoutes);
+
+const settlementAccountingRoutes = require("./routes/settlementAccountingRoutes");
+app.use("/api", settlementAccountingRoutes);
 
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
