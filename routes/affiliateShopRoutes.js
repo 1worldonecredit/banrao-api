@@ -1,6 +1,6 @@
 const express = require("express");
 const router = express.Router();
-const pool = require("../db"); // ปรับ path ให้ตรงกับไฟล์เชื่อมต่อ DB ของคุณ (เช่น ../config/db หรือ ../db)
+//const pool = require("../db"); // ปรับ path ให้ตรงกับไฟล์เชื่อมต่อ DB ของคุณ (เช่น ../config/db หรือ ../db)
 
 // 1. ดึงหมวดหมู่สินค้าตามประเภทร้าน (shop_type_id)
 router.get("/product-categories", async (req, res) => {
