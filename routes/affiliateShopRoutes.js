@@ -1,26 +1,49 @@
 const express = require("express");
 const router = express.Router();
+const { Pool } = require("pg");
 
-const getPool = (req) => req.app.get("pgPool");
+// สร้าง Pool สำรองจาก DATABASE_URL อัตโนมัติ กรณี server.js ไม่ได้ส่ง pgPool มา
+let fallbackPool = null;
+const getPool = (req) => {
+  const appPool = req.app.get("pgPool") || req.app.get("pool");
+  if (appPool) return appPool;
+  if (!fallbackPool) {
+    fallbackPool = new Pool({
+      connectionString: process.env.DATABASE_URL,
+      ssl: { rejectUnauthorized: false },
+    });
+  }
+  return fallbackPool;
+};
 
-// 1. ดึงหมวดหมู่สินค้าตามประเภทร้าน (shop_type_id)
+// 1. ดึงหมวดหมู่สินค้าตามประเภทร้าน (ถ้าไม่พบตามประเภทร้าน ให้ดึงทั้งหมดมาแสดงแทน)
 router.get("/product-categories", async (req, res) => {
   try {
     const pool = getPool(req);
     const { shop_type_id } = req.query;
-    const params = [];
-    let sql = `
-      SELECT category_id, shop_type_id, name_th, sort_order
-      FROM master_product_categories
-      WHERE is_active = true
-    `;
-    if (shop_type_id) {
-      params.push(Number(shop_type_id));
-      sql += ` AND shop_type_id = $1`;
-    }
-    sql += ` ORDER BY sort_order ASC, category_id ASC`;
+    let rows = [];
 
-    const { rows } = await pool.query(sql, params);
+    if (shop_type_id && !isNaN(Number(shop_type_id))) {
+      const result = await pool.query(
+        `SELECT category_id, shop_type_id, name_th, sort_order
+         FROM master_product_categories
+         WHERE is_active = true AND shop_type_id = $1
+         ORDER BY sort_order ASC, category_id ASC`,
+        [Number(shop_type_id)]
+      );
+      rows = result.rows;
+    }
+
+    if (rows.length === 0) {
+      const allRes = await pool.query(
+        `SELECT category_id, shop_type_id, name_th, sort_order
+         FROM master_product_categories
+         WHERE is_active = true
+         ORDER BY shop_type_id ASC, sort_order ASC, category_id ASC`
+      );
+      rows = allRes.rows;
+    }
+
     res.json({ success: true, items: rows });
   } catch (err) {
     console.error("GET /product-categories error:", err);
