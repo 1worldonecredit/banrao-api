@@ -1,10 +1,12 @@
 const express = require("express");
 const router = express.Router();
-//const pool = require("../db"); // ปรับ path ให้ตรงกับไฟล์เชื่อมต่อ DB ของคุณ (เช่น ../config/db หรือ ../db)
+
+const getPool = (req) => req.app.get("pgPool");
 
 // 1. ดึงหมวดหมู่สินค้าตามประเภทร้าน (shop_type_id)
 router.get("/product-categories", async (req, res) => {
   try {
+    const pool = getPool(req);
     const { shop_type_id } = req.query;
     const params = [];
     let sql = `
@@ -29,6 +31,7 @@ router.get("/product-categories", async (req, res) => {
 // 2. ปักตะกร้าสินค้าลงโปรไฟล์ของนักรีวิว (แยกชัดเจนว่าของร้านไหน)
 router.post("/affiliate/pins", async (req, res) => {
   try {
+    const pool = getPool(req);
     const { promoter_account_id, shop_id, product_id } = req.body;
     if (!promoter_account_id || !shop_id || !product_id) {
       return res.status(400).json({ success: false, message: "ข้อมูลไม่ครบถ้วน" });
@@ -53,6 +56,7 @@ router.post("/affiliate/pins", async (req, res) => {
 // 3. ยกเลิกปักตะกร้า (ปิดสถานะ is_active = false ไม่ลบข้อมูลจริง)
 router.delete("/affiliate/pins/:product_id", async (req, res) => {
   try {
+    const pool = getPool(req);
     const { product_id } = req.params;
     const { account_id } = req.query;
     if (!account_id) {
@@ -73,9 +77,10 @@ router.delete("/affiliate/pins/:product_id", async (req, res) => {
   }
 });
 
-// 4. ดึงรายการตะกร้าที่ปักไว้ (ใช้แสดงทั้งในหน้า /profile และตอนเลือกปักตะกร้าใน Video/Story)
+// 4. ดึงรายการตะกร้าที่ปักไว้ (ตรงกับคอลัมน์ item_id และ item_name ใน shop_menu_items)
 router.get("/affiliate/pins", async (req, res) => {
   try {
+    const pool = getPool(req);
     const { account_id } = req.query;
     if (!account_id) {
       return res.status(400).json({ success: false, message: "ไม่พบ account_id" });
@@ -117,6 +122,7 @@ router.get("/affiliate/pins", async (req, res) => {
 // 5. ผูกตะกร้าสินค้าเข้ากับ Video / Story ตอนโพสต์
 router.post("/affiliate/video-pins", async (req, res) => {
   try {
+    const pool = getPool(req);
     const { story_or_video_id, promoter_account_id, shop_id, product_id } = req.body;
     if (!story_or_video_id || !promoter_account_id || !shop_id || !product_id) {
       return res.status(400).json({ success: false, message: "ข้อมูลผูกตะกร้าวิดีโอไม่ครบ" });
@@ -136,9 +142,10 @@ router.post("/affiliate/video-pins", async (req, res) => {
   }
 });
 
-// 6. ดึงสรุปยอดค่าคอมมิชชั่นของนักรีวิว (ใช้แสดงในหน้า Profile และปุ่มลอย)
+// 6. ดึงสรุปยอดค่าคอมมิชชั่นของนักรีวิว
 router.get("/affiliate/summary", async (req, res) => {
   try {
+    const pool = getPool(req);
     const { account_id } = req.query;
     if (!account_id) {
       return res.status(400).json({ success: false, message: "ไม่พบ account_id" });
@@ -158,6 +165,42 @@ router.get("/affiliate/summary", async (req, res) => {
   } catch (err) {
     console.error("GET /affiliate/summary error:", err);
     res.status(500).json({ success: false, message: "โหลดสรุปค่าคอมมิชชั่นไม่สำเร็จ" });
+  }
+});
+
+// 7. ดึงประวัติค่าคอมมิชชั่นของนักรีวิว (ใช้ใน FinancialSummaryPanel วัน/เดือน/ปี ไทย)
+router.get("/affiliate/commissions", async (req, res) => {
+  try {
+    const pool = getPool(req);
+    const { account_id } = req.query;
+    if (!account_id) {
+      return res.status(400).json({ success: false, message: "ไม่พบ account_id" });
+    }
+
+    const { rows } = await pool.query(
+      `SELECT
+          ac.commission_id,
+          ac.order_id,
+          ac.shop_id,
+          ac.product_id,
+          ac.commission_amount,
+          ac.status,
+          ac.created_at,
+          ac.paid_at,
+          s.shop_name,
+          m.item_name AS product_name
+       FROM affiliate_commissions ac
+       LEFT JOIN shops s ON s.shop_id = ac.shop_id
+       LEFT JOIN shop_menu_items m ON m.item_id::text = ac.product_id
+       WHERE ac.promoter_account_id = $1
+       ORDER BY ac.created_at DESC`,
+      [account_id]
+    );
+
+    res.json({ success: true, items: rows });
+  } catch (err) {
+    console.error("GET /affiliate/commissions error:", err);
+    res.status(500).json({ success: false, message: "โหลดประวัติค่าคอมมิชชั่นไม่สำเร็จ" });
   }
 });
 
