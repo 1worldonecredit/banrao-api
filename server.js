@@ -13585,11 +13585,11 @@ app.post('/api/wallets/create-group', async (req, res) => {
         const newWalletId = crypto.randomUUID();
         const newCode = await generateSafeNormalPublicCode();
 
-        const wIns = await client.query(
+       const wIns = await client.query(
             `INSERT INTO wallets (
-                wallet_id, account_id, wallet_name, owner_type, balance, locked_balance,
+                wallet_id, account_id, owner_id, wallet_name, owner_type, balance, locked_balance,
                 required_approvals, public_code, logo_url, status, created_at, updated_at
-            ) VALUES ($1,$2,$3,$4,0,0,$5,$6,$7,'ACTIVE',NOW(),NOW())
+            ) VALUES ($1,$2,$2,$3,$4,0,0,$5,$6,$7,'ACTIVE',NOW(),NOW())
             RETURNING *`,
             [newWalletId, account_id, wallet_name.trim(), safeType, reqApp, newCode, logo_url]
         );
