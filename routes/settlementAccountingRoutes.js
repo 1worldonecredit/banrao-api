@@ -424,10 +424,6 @@ async function executePayoutBatch(pool, batchId, actorId = "SYSTEM_AUTO") {
     client.release();
   }
 }
-
-// ============================================================================
-// 1. ตั้งค่ารอบการโอนเงินหลักของระบบ (T+N / โหมด Auto หรือ Admin PIN)
-// ============================================================================
 router.get("/admin/settlement/settings", async (req, res) => {
   try {
     const pool = getPool(req);
@@ -442,6 +438,12 @@ router.get("/admin/settlement/settings", async (req, res) => {
         affiliate_delay_days: 3,
         settlement_cutoff_mode: "NEXT_DAY",
         auto_payout_enabled: false,
+        village_gp_share_percent: 20,
+        shop_referrer_gp_percent: 10,
+        village_referrer_gp_percent: 5,
+        shop_open_referrer_percent: 10,
+        package_village_share_percent: 15,
+        package_referrer_percent: 10,
       },
     });
   } catch (err) {
@@ -458,20 +460,37 @@ router.put("/admin/settlement/settings", async (req, res) => {
       affiliate_delay_days = 3,
       settlement_cutoff_mode = "NEXT_DAY",
       auto_payout_enabled = false,
+      village_gp_share_percent = 20,
+      shop_referrer_gp_percent = 10,
+      village_referrer_gp_percent = 5,
+      shop_open_referrer_percent = 10,
+      package_village_share_percent = 15,
+      package_referrer_percent = 10,
       updated_by = "ADMIN",
     } = req.body;
+
+    const clampPct = (v) => Math.min(100, Math.max(0, Number(v) || 0));
 
     const { rows } = await pool.query(
       `INSERT INTO system_settlement_settings (
           setting_key, merchant_delay_days, affiliate_delay_days,
-          settlement_cutoff_mode, auto_payout_enabled, updated_by, updated_at
-       ) VALUES ('GLOBAL_SHOP_SETTLEMENT', $1, $2, $3, $4, $5, NOW())
+          settlement_cutoff_mode, auto_payout_enabled,
+          village_gp_share_percent, shop_referrer_gp_percent, village_referrer_gp_percent,
+          shop_open_referrer_percent, package_village_share_percent, package_referrer_percent,
+          updated_by, updated_at
+       ) VALUES ('GLOBAL_SHOP_SETTLEMENT', $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11, NOW())
        ON CONFLICT (setting_key)
        DO UPDATE SET
           merchant_delay_days = EXCLUDED.merchant_delay_days,
           affiliate_delay_days = EXCLUDED.affiliate_delay_days,
           settlement_cutoff_mode = EXCLUDED.settlement_cutoff_mode,
           auto_payout_enabled = EXCLUDED.auto_payout_enabled,
+          village_gp_share_percent = EXCLUDED.village_gp_share_percent,
+          shop_referrer_gp_percent = EXCLUDED.shop_referrer_gp_percent,
+          village_referrer_gp_percent = EXCLUDED.village_referrer_gp_percent,
+          shop_open_referrer_percent = EXCLUDED.shop_open_referrer_percent,
+          package_village_share_percent = EXCLUDED.package_village_share_percent,
+          package_referrer_percent = EXCLUDED.package_referrer_percent,
           updated_by = EXCLUDED.updated_by,
           updated_at = NOW()
        RETURNING *`,
@@ -480,6 +499,12 @@ router.put("/admin/settlement/settings", async (req, res) => {
         Math.max(0, parseInt(affiliate_delay_days, 10) || 0),
         settlement_cutoff_mode,
         Boolean(auto_payout_enabled),
+        clampPct(village_gp_share_percent),
+        clampPct(shop_referrer_gp_percent),
+        clampPct(village_referrer_gp_percent),
+        clampPct(shop_open_referrer_percent),
+        clampPct(package_village_share_percent),
+        clampPct(package_referrer_percent),
         String(updated_by),
       ]
     );

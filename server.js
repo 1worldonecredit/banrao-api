@@ -13582,7 +13582,7 @@ app.post('/api/wallets/create-group', async (req, res) => {
     const client = await pgPool.connect();
     try {
         await client.query('BEGIN');
-        const newWalletId = `WLT-${crypto.randomUUID().slice(0, 12).toUpperCase()}`;
+        const newWalletId = crypto.randomUUID();
         const newCode = await generateSafeNormalPublicCode();
 
         const wIns = await client.query(
