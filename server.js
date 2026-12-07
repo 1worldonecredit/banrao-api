@@ -16025,15 +16025,17 @@ app.put('/api/merchant/products/:item_id', async (req, res) => {
 });
 
 
-
-// ดึงรายการสินค้าที่เปิดขายของร้านค้า (สำหรับหน้าร้านฝั่งลูกค้า)
+// ดึงรายการสินค้าที่เปิดขายของร้านค้า (สำหรับหน้าร้านฝั่งลูกค้า + โปรโมชั่น + ค่าคอมรีวิว)
 app.get('/api/shops/:shop_id/products', async (req, res) => {
     const { shop_id } = req.params;
     try {
         const result = await pgPool.query(
             `SELECT item_id, shop_id, item_name, description, price,
                     image_url, image_title, image_description,
-                    allow_dine_in, allow_pickup, allow_delivery, is_available
+                    allow_dine_in, allow_pickup, allow_delivery, is_available,
+                    category_id, weight_grams,
+                    marketing_fee, marketing_fee_type,
+                    promo_type, promo_min_spend, promo_start_at, promo_end_at
              FROM shop_menu_items
              WHERE shop_id = $1 AND is_available = TRUE
              ORDER BY item_id DESC`,
