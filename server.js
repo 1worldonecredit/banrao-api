@@ -15846,8 +15846,7 @@ app.put('/api/merchant/my-shop/:shop_id', async (req, res) => {
         return res.status(500).json({ success: false, message: err.message });
     }
 });
-
-// 3. เพิ่มสินค้า / เมนูใหม่ (พร้อมชื่อภาพ, คำอธิบายภาพ, ตัวเลือก กินที่ร้าน / รับเอง / จัดส่ง)
+// 3. เพิ่มสินค้า / เมนูใหม่ (รองรับหมวดหมู่, น้ำหนักกล่อง, ต้นทุน, ค่าการตลาด, โปรโมชั่น+เวลานับถอยหลัง)
 app.post('/api/merchant/shops/:shop_id/products', async (req, res) => {
     const { shop_id } = req.params;
     const {
@@ -15860,7 +15859,16 @@ app.post('/api/merchant/shops/:shop_id/products', async (req, res) => {
         image_description,
         allow_dine_in = true,
         allow_pickup = true,
-        allow_delivery = true
+        allow_delivery = true,
+        category_id = null,
+        weight_grams = 0,
+        cost_price = 0,
+        marketing_fee = 0,
+        marketing_fee_type = 'BAHT',
+        promo_type = 'NONE',
+        promo_min_spend = 0,
+        promo_start_at = null,
+        promo_end_at = null
     } = req.body;
 
     if (!item_name || price === undefined || price === '') {
@@ -15881,8 +15889,20 @@ app.post('/api/merchant/shops/:shop_id/products', async (req, res) => {
             `INSERT INTO shop_menu_items (
                 shop_id, item_name, description, price, image_url,
                 image_title, image_description,
-                allow_dine_in, allow_pickup, allow_delivery, is_available
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, TRUE)
+                allow_dine_in, allow_pickup, allow_delivery,
+                category_id, weight_grams, cost_price,
+                marketing_fee, marketing_fee_type,
+                promo_type, promo_min_spend, promo_start_at, promo_end_at,
+                is_available
+            ) VALUES (
+                $1, $2, $3, $4, $5,
+                $6, $7,
+                $8, $9, $10,
+                $11, $12, $13,
+                $14, $15,
+                $16, $17, $18, $19,
+                TRUE
+            )
             RETURNING *`,
             [
                 shop_id,
@@ -15894,7 +15914,16 @@ app.post('/api/merchant/shops/:shop_id/products', async (req, res) => {
                 image_description || '',
                 Boolean(allow_dine_in),
                 Boolean(allow_pickup),
-                Boolean(allow_delivery)
+                Boolean(allow_delivery),
+                category_id ? Number(category_id) : null,
+                Boolean(allow_delivery) ? Number(weight_grams || 0) : 0,
+                Number(cost_price || 0),
+                Number(marketing_fee || 0),
+                marketing_fee_type || 'BAHT',
+                promo_type || 'NONE',
+                promo_type === 'MIN_SPEND' ? Number(promo_min_spend || 0) : 0,
+                promo_type !== 'NONE' && promo_start_at ? promo_start_at : null,
+                promo_type !== 'NONE' && promo_end_at ? promo_end_at : null
             ]
         );
 
@@ -15919,7 +15948,16 @@ app.put('/api/merchant/products/:item_id', async (req, res) => {
         allow_dine_in,
         allow_pickup,
         allow_delivery,
-        is_available
+        is_available,
+        category_id,
+        weight_grams,
+        cost_price,
+        marketing_fee,
+        marketing_fee_type,
+        promo_type,
+        promo_min_spend,
+        promo_start_at,
+        promo_end_at
     } = req.body;
 
     try {
@@ -15935,23 +15973,41 @@ app.put('/api/merchant/products/:item_id', async (req, res) => {
                  allow_pickup = COALESCE($8, m.allow_pickup),
                  allow_delivery = COALESCE($9, m.allow_delivery),
                  is_available = COALESCE($10, m.is_available),
+                 category_id = COALESCE($11, m.category_id),
+                 weight_grams = COALESCE($12, m.weight_grams),
+                 cost_price = COALESCE($13, m.cost_price),
+                 marketing_fee = COALESCE($14, m.marketing_fee),
+                 marketing_fee_type = COALESCE($15, m.marketing_fee_type),
+                 promo_type = COALESCE($16, m.promo_type),
+                 promo_min_spend = COALESCE($17, m.promo_min_spend),
+                 promo_start_at = CASE WHEN $16::varchar = 'NONE' THEN NULL ELSE COALESCE($18, m.promo_start_at) END,
+                 promo_end_at = CASE WHEN $16::varchar = 'NONE' THEN NULL ELSE COALESCE($19, m.promo_end_at) END,
                  updated_at = NOW()
              FROM shops s
              WHERE m.shop_id = s.shop_id
-               AND m.item_id = $11
-               AND s.owner_account_id = $12
+               AND m.item_id = $20
+               AND s.owner_account_id = $21
              RETURNING m.*`,
             [
-                item_name,
-                description,
-                price !== undefined ? Number(price) : null,
-                image_url,
-                image_title,
-                image_description,
-                allow_dine_in,
-                allow_pickup,
-                allow_delivery,
-                is_available,
+                item_name ?? null,
+                description ?? null,
+                price !== undefined && price !== '' ? Number(price) : null,
+                image_url ?? null,
+                image_title ?? null,
+                image_description ?? null,
+                allow_dine_in ?? null,
+                allow_pickup ?? null,
+                allow_delivery ?? null,
+                is_available ?? null,
+                category_id !== undefined && category_id !== '' ? Number(category_id) : null,
+                weight_grams !== undefined && weight_grams !== '' ? Number(weight_grams) : null,
+                cost_price !== undefined && cost_price !== '' ? Number(cost_price) : null,
+                marketing_fee !== undefined && marketing_fee !== '' ? Number(marketing_fee) : null,
+                marketing_fee_type ?? null,
+                promo_type ?? null,
+                promo_min_spend !== undefined && promo_min_spend !== '' ? Number(promo_min_spend) : null,
+                promo_start_at ?? null,
+                promo_end_at ?? null,
                 item_id,
                 owner_account_id
             ]

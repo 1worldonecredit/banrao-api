@@ -90,7 +90,7 @@ router.get("/affiliate/pins", async (req, res) => {
           ap.created_at AS pinned_at,
           s.shop_name,
           s.cover_image_url AS shop_cover_url,
-          m.name AS product_name,
+          m.item_name AS product_name,
           m.price,
           m.image_url AS product_image_url,
           m.marketing_fee,
@@ -101,7 +101,7 @@ router.get("/affiliate/pins", async (req, res) => {
           m.promo_end_at
        FROM affiliate_pins ap
        JOIN shops s ON s.shop_id = ap.shop_id
-       JOIN shop_menu_items m ON m.id::text = ap.product_id
+       JOIN shop_menu_items m ON m.item_id::text = ap.product_id
        WHERE ap.promoter_account_id = $1 AND ap.is_active = true
        ORDER BY ap.created_at DESC`,
       [account_id]
