@@ -141,37 +141,6 @@ router.get("/shipper/lookup-citizen", async (req, res) => {
   }
 });
 
-router.get("/shipper/voice-guides", async (req, res) => {
-  try {
-    const pool = getPool(req);
-    const { rows } = await pool.query(
-      `SELECT * FROM shipper_voice_guides WHERE is_active = TRUE ORDER BY step_order ASC`
-    );
-    res.json({ success: true, guides: rows });
-  } catch (err) {
-    res.status(500).json({ success: false, message: "โหลดสคริปต์เสียงไม่สำเร็จ" });
-  }
-});
-
-router.put("/admin/shipper/voice-guides/:step_key", async (req, res) => {
-  try {
-    const pool = getPool(req);
-    const { voice_text, step_title, is_active = true } = req.body;
-    const { rows } = await pool.query(
-      `UPDATE shipper_voice_guides
-       SET voice_text = COALESCE($1, voice_text),
-           step_title = COALESCE($2, step_title),
-           is_active = $3,
-           updated_at = NOW()
-       WHERE step_key = $4
-       RETURNING *`,
-      [voice_text, step_title, Boolean(is_active), req.params.step_key]
-    );
-    res.json({ success: true, guide: rows[0] });
-  } catch (err) {
-    res.status(500).json({ success: false, message: "แก้ไขสคริปต์เสียงไม่สำเร็จ" });
-  }
-});
 
 // ============================================================================
 // 2. ลงทะเบียน / ส่งคำขอแก้ไข บ้านเรา Shipper + ดูสถานะของตนเอง
