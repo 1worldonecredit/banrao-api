@@ -392,13 +392,18 @@ router.put("/admin/shipper/settings", async (req, res) => {
           cancel_ban_days = COALESCE($5, cancel_ban_days),
           default_radius_km = COALESCE($6, default_radius_km),
           expiry_alert_days = COALESCE($7, expiry_alert_days),
-          updated_by = $8, updated_at = NOW()
+          first_km_base_fee = COALESCE($8, first_km_base_fee),
+          price_per_meter = COALESCE($9, price_per_meter),
+          eta_buffer_minutes = COALESCE($10, eta_buffer_minutes),
+          shipper_gp_percent = COALESCE($11, shipper_gp_percent),
+          updated_by = $12, updated_at = NOW()
        WHERE setting_key = 'GLOBAL_SHIPPER_CONFIG'
        RETURNING *`,
       [
         b.registration_fee, b.annual_renewal_fee, b.max_complaints_before_ban,
         b.max_cancels_per_month, b.cancel_ban_days, b.default_radius_km,
-        b.expiry_alert_days, String(b.updated_by || "ADMIN"),
+        b.expiry_alert_days, b.first_km_base_fee, b.price_per_meter,
+        b.eta_buffer_minutes, b.shipper_gp_percent, String(b.updated_by || "ADMIN"),
       ]
     );
     res.json({ success: true, settings: rows[0] });
@@ -842,6 +847,285 @@ router.post("/shipper/favorites/toggle", async (req, res) => {
     res.json({ success: true, is_favorite: true });
   } catch (err) {
     res.status(500).json({ success: false, message: "บันทึกผู้ให้บริการที่พอใจไม่สำเร็จ" });
+  }
+});
+
+
+// ============================================================================
+// 7. คำนวณระยะทางเป็น "เมตร" (กม.แรกมีราคาเริ่มต้น + เมตรถัดไปคิดเป็นเมตร)
+// ============================================================================
+function calcDistanceMeters(lat1, lng1, lat2, lng2) {
+  if (!lat1 || !lng1 || !lat2 || !lng2) return 1000;
+  const R = 6371000; // รัศมีโลกเป็นเมตร
+  const toRad = (d) => (d * Math.PI) / 180;
+  const dLat = toRad(Number(lat2) - Number(lat1));
+  const dLng = toRad(Number(lng2) - Number(lng1));
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(Number(lat1))) *
+      Math.cos(toRad(Number(lat2))) *
+      Math.sin(dLng / 2) ** 2;
+  return Math.max(100, Math.round(2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))));
+}
+
+function calcMeterDeliveryPricing(distanceMeters, settings) {
+  const firstKmBase = Number(settings?.first_km_base_fee ?? 25);
+  const perMeter = Number(settings?.price_per_meter ?? 0.01);
+  const gpPercent = Number(settings?.shipper_gp_percent ?? 15);
+  const bufferMin = Number(settings?.eta_buffer_minutes ?? 5);
+
+  const extraMeters = Math.max(0, distanceMeters - 1000);
+  const deliveryFee = Number((firstKmBase + extraMeters * perMeter).toFixed(2));
+  const shipperNetEarning = Number((deliveryFee * (1 - gpPercent / 100)).toFixed(2));
+  // ความเร็วเฉลี่ย 30 กม./ชม. (= 500 เมตร/นาที) + บวกเวลาเผื่อ 5 นาที
+  const travelMinutes = Math.max(3, Math.ceil(distanceMeters / 500));
+  const etaMinutes = travelMinutes + bufferMin;
+
+  return {
+    distance_meters: distanceMeters,
+    distance_km: Number((distanceMeters / 1000).toFixed(2)),
+    delivery_fee: deliveryFee,
+    shipper_net_earning: shipperNetEarning,
+    eta_minutes: etaMinutes,
+  };
+}
+
+// ============================================================================
+// 8. ร้านค้ากด "แพ็คเสร็จ -> ส่งเข้ากระดานไรเดอร์" (ดึงข้อมูลร้านเต็ม + คิดค่าส่งเป็นเมตร)
+// ============================================================================
+router.post("/shipper/jobs/dispatch-from-order", async (req, res) => {
+  const { order_id, preferred_shipper_id = null } = req.body || {};
+  if (!order_id) return res.status(400).json({ success: false, message: "ต้องระบุ order_id" });
+
+  try {
+    const pool = getPool(req);
+
+    // เช็กว่ายิงเข้ากระดานไปแล้วหรือยัง (ป้องกันซ้ำ)
+    const dup = await pool.query(
+      `SELECT * FROM shipper_job_board WHERE ref_order_id = $1 AND status <> 'CANCELLED' LIMIT 1`,
+      [String(order_id)]
+    );
+    if (dup.rowCount > 0) {
+      return res.json({ success: true, already_dispatched: true, job: dup.rows[0] });
+    }
+
+    // ดึงข้อมูลออเดอร์ + ข้อมูลร้านค้าแบบเต็ม + รูปโปรไฟล์ลูกค้า
+    const ordRes = await pool.query(
+      `SELECT o.*,
+              s.shop_name, s.address AS shop_address, s.phone AS shop_phone,
+              s.lat AS shop_lat, s.lng AS shop_lng, s.logo_url AS shop_logo_url,
+              (
+                SELECT cpm.image_url FROM user_accounts ua
+                JOIN citizen_profiles_media cpm ON cpm.profile_id = ua.profile_id AND cpm.is_active = TRUE
+                WHERE ua.account_id = o.buyer_account_id
+                ORDER BY cpm.uploaded_at DESC LIMIT 1
+              ) AS customer_avatar_url
+       FROM shop_orders o
+       JOIN shops s ON s.shop_id = o.shop_id
+       WHERE o.order_id::text = $1 LIMIT 1`,
+      [String(order_id)]
+    );
+    if (ordRes.rowCount === 0) return res.status(404).json({ success: false, message: "ไม่พบคำสั่งซื้อ" });
+    const o = ordRes.rows[0];
+
+    const sRes = await pool.query(
+      `SELECT * FROM sys_shipper_settings WHERE setting_key = 'GLOBAL_SHIPPER_CONFIG' LIMIT 1`
+    );
+    const settings = sRes.rows[0] || {};
+
+    const distMeters = calcDistanceMeters(o.shop_lat, o.shop_lng, o.delivery_lat, o.delivery_lng);
+    const pricing = calcMeterDeliveryPricing(distMeters, settings);
+    const jobNo = `JOB-${String(o.order_no || Date.now()).replace(/[^A-Z0-9-]/gi, "")}`;
+
+    const ins = await pool.query(
+      `INSERT INTO shipper_job_board (
+          job_no, job_category, required_vehicle_types, ref_order_id, shop_id,
+          customer_account_id, preferred_shipper_id,
+          pickup_name, pickup_address, pickup_lat, pickup_lng, shop_logo_url, shop_phone,
+          dropoff_name, dropoff_address, dropoff_lat, dropoff_lng, customer_avatar_url,
+          distance_km, distance_meters, item_collateral_amount,
+          delivery_fee, shipper_net_earning, eta_minutes, status
+       ) VALUES (
+          $1, 'FOOD_DELIVERY', ARRAY['MOTORCYCLE','SEDAN'], $2, $3,
+          $4, $5,
+          $6, $7, $8, $9, $10, $11,
+          $12, $13, $14, $15, $16,
+          $17, $18, $19,
+          $20, $21, $22, 'OPEN'
+       ) RETURNING *`,
+      [
+        jobNo, String(o.order_id), o.shop_id,
+        o.buyer_account_id, preferred_shipper_id || null,
+        o.shop_name, o.shop_address || "-", o.shop_lat, o.shop_lng, o.shop_logo_url || null, o.shop_phone || "",
+        o.buyer_name || "ลูกค้าบ้านเรา", o.delivery_address || "-", o.delivery_lat, o.delivery_lng, o.customer_avatar_url || null,
+        pricing.distance_km, pricing.distance_meters, Number(o.subtotal_amount || 0),
+        pricing.delivery_fee, pricing.shipper_net_earning, pricing.eta_minutes,
+      ]
+    );
+
+    res.json({ success: true, job: ins.rows[0], pricing });
+  } catch (err) {
+    console.error("POST /shipper/jobs/dispatch-from-order error:", err);
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// ============================================================================
+// 9. ร้านค้าสแกน QR / กรอกรหัสรับงาน -> ดึงหน้าคนขับ + ข้อมูลรถ + รายการสินค้าให้ตรวจ
+// ============================================================================
+router.get("/shipper/jobs/verify-qr/:code", async (req, res) => {
+  try {
+    const pool = getPool(req);
+    const code = String(req.params.code || "").trim();
+    const { shop_id } = req.query;
+
+    const q = await pool.query(
+      `SELECT j.*,
+              sp.shipper_code, sp.full_name AS shipper_name, sp.phone AS shipper_phone,
+              sp.avatar_url AS shipper_avatar_url, sp.vehicle_type, sp.vehicle_brand,
+              sp.vehicle_model, sp.license_plate, sp.license_plate_province, sp.rating_avg
+       FROM shipper_job_board j
+       JOIN shipper_profiles sp ON sp.shipper_id = j.assigned_shipper_id
+       WHERE j.pickup_verify_code = $1
+         AND ($2::text = '' OR j.shop_id::text = $2::text)
+       ORDER BY j.accepted_at DESC LIMIT 1`,
+      [code, String(shop_id || "")]
+    );
+
+    if (q.rowCount === 0) {
+      return res.status(404).json({ success: false, message: "ไม่พบรหัสรับงานนี้ หรือไม่ใช่รหัสของร้านคุณ" });
+    }
+    const job = q.rows[0];
+
+    let items = [];
+    if (job.ref_order_id) {
+      const itRes = await pool.query(
+        `SELECT item_name, quantity, unit_price, total_price FROM shop_order_items WHERE order_id::text = $1`,
+        [String(job.ref_order_id)]
+      );
+      items = itRes.rows;
+    }
+
+    res.json({ success: true, job, items });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "ตรวจสอบรหัสรับงานไม่สำเร็จ" });
+  }
+});
+
+// ร้านค้าติ๊ก "หน้าตรงกับระบบ" + ถ่ายรูปส่งมอบ -> เริ่มนับถอยหลัง ETA + แจ้งลูกค้า
+router.post("/shipper/jobs/:job_id/shop-handover", async (req, res) => {
+  const { face_verified, shop_handover_photo_url } = req.body || {};
+  if (!face_verified) {
+    return res.status(400).json({ success: false, message: "กรุณาติ๊กยืนยันว่าคนรับสินค้าหน้าตรงกับระบบก่อนส่งมอบ" });
+  }
+  if (!shop_handover_photo_url) {
+    return res.status(400).json({ success: false, message: "กรุณาถ่ายรูปขณะส่งมอบสินค้าให้คนขับ" });
+  }
+
+  try {
+    const pool = getPool(req);
+    const upd = await pool.query(
+      `UPDATE shipper_job_board
+       SET shop_face_verified = TRUE,
+           shop_handover_photo_url = $1,
+           shop_handover_at = NOW(),
+           status = 'PICKED_UP',
+           eta_deadline_at = NOW() + (eta_minutes || ' minutes')::interval,
+           updated_at = NOW()
+       WHERE job_id = $2
+       RETURNING *`,
+      [shop_handover_photo_url, req.params.job_id]
+    );
+    if (upd.rowCount === 0) return res.status(404).json({ success: false, message: "ไม่พบงานนี้" });
+
+    const job = upd.rows[0];
+    if (job.ref_order_id) {
+      await pool.query(
+        `UPDATE shop_orders SET status = 'DELIVERING', updated_at = NOW() WHERE order_id::text = $1`,
+        [String(job.ref_order_id)]
+      );
+    }
+
+    res.json({ success: true, message: "ยืนยันส่งมอบสินค้าให้ Shipper แล้ว! ระบบเริ่มนับถอยหลังแจ้งลูกค้าทันที", job });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// คนขับกดปุ่มรับสินค้า + ถ่ายรูปยืนยันฝั่งคนขับ -> เข้าสู่สถานะ DELIVERING เต็มรูปแบบ
+router.post("/shipper/jobs/:job_id/shipper-pickup", async (req, res) => {
+  const { account_id, shipper_pickup_photo_url } = req.body || {};
+  if (!shipper_pickup_photo_url) {
+    return res.status(400).json({ success: false, message: "กรุณาถ่ายรูปสินค้าที่รับจากร้านเพื่อเป็นหลักฐาน" });
+  }
+
+  try {
+    const pool = getPool(req);
+    const upd = await pool.query(
+      `UPDATE shipper_job_board
+       SET shipper_pickup_photo_url = $1,
+           picked_up_at = NOW(),
+           status = 'DELIVERING',
+           eta_deadline_at = COALESCE(eta_deadline_at, NOW() + (eta_minutes || ' minutes')::interval),
+           updated_at = NOW()
+       WHERE job_id = $2 AND assigned_account_id::text = $3
+       RETURNING *`,
+      [shipper_pickup_photo_url, req.params.job_id, String(account_id)]
+    );
+    if (upd.rowCount === 0) return res.status(404).json({ success: false, message: "ไม่พบงานนี้ของคุณ" });
+
+    res.json({ success: true, message: "บันทึกภาพรับสินค้าแล้ว! เริ่มนำส่งลูกค้าได้เลย", job: upd.rows[0] });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+// ============================================================================
+// 10. อัปเดตพิกัดเรียลไทม์ (คนขับ & ลูกค้า) + ดึงข้อมูลติดตามสำหรับปุ่มลอยและแผนที่
+// ============================================================================
+router.post("/shipper/jobs/:job_id/live-location", async (req, res) => {
+  const { role, lat, lng } = req.body || {}; // role: 'SHIPPER' | 'CUSTOMER'
+  if (!lat || !lng) return res.status(400).json({ success: false, message: "ต้องระบุพิกัด lat/lng" });
+
+  try {
+    const pool = getPool(req);
+    const colLat = role === "CUSTOMER" ? "customer_live_lat" : "shipper_live_lat";
+    const colLng = role === "CUSTOMER" ? "customer_live_lng" : "shipper_live_lng";
+
+    await pool.query(
+      `UPDATE shipper_job_board
+       SET ${colLat} = $1, ${colLng} = $2, last_location_at = NOW()
+       WHERE job_id = $3`,
+      [Number(lat), Number(lng), req.params.job_id]
+    );
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "อัปเดตพิกัดไม่สำเร็จ" });
+  }
+});
+
+// ดึงงานที่กำลังจัดส่งอยู่ของลูกค้า (ใช้แสดงปุ่มลอยนับถอยหลัง + เสียง AI Cyrus + แผนที่เห็นหน้าคนขับ)
+router.get("/shipper/customer/active-deliveries", async (req, res) => {
+  try {
+    const pool = getPool(req);
+    const { account_id } = req.query;
+    if (!account_id) return res.json({ success: true, deliveries: [] });
+
+    const { rows } = await pool.query(
+      `SELECT j.*,
+              sp.shipper_code, sp.full_name AS shipper_name, sp.phone AS shipper_phone,
+              sp.avatar_url AS shipper_avatar_url, sp.vehicle_type, sp.vehicle_brand,
+              sp.license_plate, sp.rating_avg
+       FROM shipper_job_board j
+       LEFT JOIN shipper_profiles sp ON sp.shipper_id = j.assigned_shipper_id
+       WHERE j.customer_account_id::text = $1
+         AND j.status IN ('ACCEPTED','PICKED_UP','DELIVERING')
+       ORDER BY j.updated_at DESC`,
+      [String(account_id)]
+    );
+    res.json({ success: true, deliveries: rows });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "โหลดสถานะการจัดส่งไม่สำเร็จ" });
   }
 });
 
