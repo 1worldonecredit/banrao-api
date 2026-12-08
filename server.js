@@ -18252,6 +18252,9 @@ app.use("/api", affiliateShopRoutes);
 const settlementAccountingRoutes = require("./routes/settlementAccountingRoutes");
 app.use("/api", settlementAccountingRoutes);
 
+const shipperRoutes = require("./routes/shipperRoutes");
+app.use("/api", shipperRoutes);
+
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
 });
