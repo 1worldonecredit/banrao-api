@@ -1,0 +1,848 @@
+const express = require("express");
+const router = express.Router();
+const { Pool } = require("pg");
+
+let fallbackPool = null;
+const getPool = (req) => {
+  const appPool = req?.app?.get("pgPool") || req?.app?.get("pool");
+  if (appPool) return appPool;
+  if (!fallbackPool) {
+    fallbackPool = new Pool({
+      connectionString: process.env.DATABASE_URL,
+      ssl: { rejectUnauthorized: false },
+    });
+  }
+  return fallbackPool;
+};
+
+// ===== ยูทิลิตี้พื้นฐาน =====
+const VEHICLE_CATEGORY_MAP = {
+  MOTORCYCLE: "FOOD_DELIVERY",
+  SEDAN: "PASSENGER",
+  SUV: "PASSENGER",
+  VAN_VIP: "PASSENGER",
+  VAN_10: "PASSENGER",
+  PICKUP: "FREIGHT_MOVING",
+  PICKUP_BOX: "FREIGHT_MOVING",
+  TRUCK_6W: "FREIGHT_MOVING",
+  TRUCK_10W: "FREIGHT_MOVING",
+  TRAILER: "FREIGHT_MOVING",
+};
+
+function getThaiTodayYMD() {
+  return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Bangkok" });
+}
+
+function getThaiYearBE() {
+  return Number(getThaiTodayYMD().slice(0, 4)) + 543;
+}
+
+function daysUntil(dateVal) {
+  if (!dateVal) return -999;
+  const today = new Date(`${getThaiTodayYMD()}T00:00:00+07:00`);
+  const target = new Date(dateVal);
+  return Math.floor((target.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+}
+
+// ตรวจสิทธิ์การรับงาน (Hard-Lock เอกสารหมดอายุ / ไม่จ่ายค่าสมัคร / แบน)
+function evaluateShipperCompliance(shipper, settings) {
+  const alertDays = Number(settings?.expiry_alert_days || 30);
+  const blockers = [];
+  const warnings = [];
+
+  if (shipper.approval_status === "BANNED") {
+    blockers.push(`บัญชีถูกตัดสิทธิ์รับงานถาวร: ${shipper.ban_reason || "ถูกร้องเรียนครบกำหนด"}`);
+  } else if (shipper.approval_status === "SUSPENDED" || (shipper.suspended_until && new Date(shipper.suspended_until) > new Date())) {
+    blockers.push(`บัญชีถูกระงับชั่วคราวถึงวันที่ ${new Date(shipper.suspended_until).toLocaleDateString("th-TH", { timeZone: "Asia/Bangkok" })}`);
+  } else if (shipper.approval_status !== "ACTIVE") {
+    blockers.push("บัญชียังไม่เปิดใช้งาน (รอตรวจสอบเอกสาร หรือยังไม่ชำระค่าสมัคร)");
+  }
+
+  if (!shipper.registration_fee_paid) {
+    blockers.push("ยังไม่ได้ชำระค่าสมัครแรกเข้า");
+  }
+
+  const checks = [
+    { key: "license", label: "ใบขับขี่", date: shipper.license_expiry_date },
+    { key: "tax", label: "ภาษีรถยนต์/ป้ายภาษี", date: shipper.tax_expiry_date },
+    { key: "prb", label: "พ.ร.บ.", date: shipper.prb_expiry_date },
+    { key: "system", label: "อายุการใช้งานระบบรายปี", date: shipper.system_expiry_date },
+  ];
+
+  for (const c of checks) {
+    if (!c.date) continue;
+    const left = daysUntil(c.date);
+    if (left < 0) {
+      blockers.push(`${c.label}หมดอายุแล้ว กรุณาต่ออายุและอัปโหลดเอกสารใหม่`);
+    } else if (left <= alertDays) {
+      warnings.push(`${c.label}จะหมดอายุในอีก ${left} วัน`);
+    }
+  }
+
+  return {
+    can_accept_jobs: blockers.length === 0,
+    blockers,
+    warnings,
+  };
+}
+
+// ตรวจรหัส PIN Admin (ใช้ตาราง sys_approval_pins เดิม)
+async function verifyAdminPin(client, adminAccountId, inputPin) {
+  const cleanPin = String(inputPin || "").trim();
+  if (!cleanPin) return false;
+  const res = await client.query(
+    `SELECT pin_code FROM sys_approval_pins
+     WHERE is_active = true
+       AND (pin_purpose IN ('ADMIN_PAYOUT', 'SUPER_ADMIN', 'FINANCE_APPROVAL')
+            OR ($1::text <> '' AND account_id::text = $1::text))
+     ORDER BY updated_at DESC LIMIT 5`,
+    [String(adminAccountId || "")]
+  );
+  return res.rows.some((r) => r.pin_code && r.pin_code !== "HASHED" && String(r.pin_code).trim() === cleanPin);
+}
+
+// ============================================================================
+// 1. ดึงข้อมูลบุคคลจากเลขบัตรประชาชน + โหลดสคริปต์เสียง AI Cyrus
+// ============================================================================
+router.get("/shipper/lookup-citizen", async (req, res) => {
+  try {
+    const pool = getPool(req);
+    const { citizen_id, account_id } = req.query;
+    if (!citizen_id && !account_id) {
+      return res.status(400).json({ success: false, message: "กรุณาระบุเลขบัตรประชาชน" });
+    }
+
+    const q = await pool.query(
+      `SELECT
+          ua.account_id,
+          ua.username_phone AS phone,
+          up.citizen_id,
+          TRIM(CONCAT(COALESCE(up.first_name, ''), ' ', COALESCE(up.last_name, ''))) AS full_name,
+          (
+            SELECT cpm.image_url FROM citizen_profiles_media cpm
+            WHERE cpm.profile_id = up.profile_id AND cpm.is_active = TRUE
+            ORDER BY cpm.uploaded_at DESC LIMIT 1
+          ) AS avatar_url
+       FROM user_accounts ua
+       LEFT JOIN user_profiles up ON ua.profile_id = up.profile_id
+       WHERE ($1::text <> '' AND up.citizen_id = $1::text)
+          OR ($2::text <> '' AND ua.account_id::text = $2::text)
+       LIMIT 1`,
+      [String(citizen_id || "").trim(), String(account_id || "").trim()]
+    );
+
+    if (q.rowCount === 0) {
+      return res.status(404).json({ success: false, message: "ไม่พบข้อมูลบัตรประชาชนนี้ในระบบบ้านเรา" });
+    }
+    res.json({ success: true, citizen: q.rows[0] });
+  } catch (err) {
+    console.error("GET /shipper/lookup-citizen error:", err);
+    res.status(500).json({ success: false, message: "ค้นหาข้อมูลบุคคลไม่สำเร็จ" });
+  }
+});
+
+router.get("/shipper/voice-guides", async (req, res) => {
+  try {
+    const pool = getPool(req);
+    const { rows } = await pool.query(
+      `SELECT * FROM shipper_voice_guides WHERE is_active = TRUE ORDER BY step_order ASC`
+    );
+    res.json({ success: true, guides: rows });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "โหลดสคริปต์เสียงไม่สำเร็จ" });
+  }
+});
+
+router.put("/admin/shipper/voice-guides/:step_key", async (req, res) => {
+  try {
+    const pool = getPool(req);
+    const { voice_text, step_title, is_active = true } = req.body;
+    const { rows } = await pool.query(
+      `UPDATE shipper_voice_guides
+       SET voice_text = COALESCE($1, voice_text),
+           step_title = COALESCE($2, step_title),
+           is_active = $3,
+           updated_at = NOW()
+       WHERE step_key = $4
+       RETURNING *`,
+      [voice_text, step_title, Boolean(is_active), req.params.step_key]
+    );
+    res.json({ success: true, guide: rows[0] });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "แก้ไขสคริปต์เสียงไม่สำเร็จ" });
+  }
+});
+
+// ============================================================================
+// 2. ลงทะเบียน / ส่งคำขอแก้ไข บ้านเรา Shipper + ดูสถานะของตนเอง
+// ============================================================================
+router.get("/shipper/my-profile", async (req, res) => {
+  try {
+    const pool = getPool(req);
+    const { account_id } = req.query;
+    if (!account_id) return res.status(400).json({ success: false, message: "ต้องระบุ account_id" });
+
+    const [pRes, sRes] = await Promise.all([
+      pool.query(`SELECT * FROM shipper_profiles WHERE account_id = $1 LIMIT 1`, [account_id]),
+      pool.query(`SELECT * FROM sys_shipper_settings WHERE setting_key = 'GLOBAL_SHIPPER_CONFIG' LIMIT 1`),
+    ]);
+    const settings = sRes.rows[0] || { registration_fee: 3500, annual_renewal_fee: 500, expiry_alert_days: 30 };
+
+    if (pRes.rowCount === 0) {
+      return res.json({ success: true, shipper: null, settings });
+    }
+    const shipper = pRes.rows[0];
+    const compliance = evaluateShipperCompliance(shipper, settings);
+    res.json({ success: true, shipper, compliance, settings });
+  } catch (err) {
+    console.error("GET /shipper/my-profile error:", err);
+    res.status(500).json({ success: false, message: "โหลดข้อมูล Shipper ไม่สำเร็จ" });
+  }
+});
+
+router.post("/shipper/register", async (req, res) => {
+  const b = req.body || {};
+  const required = [
+    "account_id", "citizen_id", "full_name",
+    "license_type", "license_expiry_date", "license_image_url",
+    "vehicle_type", "vehicle_brand", "vehicle_reg_year", "vehicle_reg_type", "license_plate",
+    "vehicle_img_front", "vehicle_img_left", "vehicle_img_right", "vehicle_img_back",
+    "tax_expiry_date", "tax_image_url", "prb_expiry_date", "prb_image_url",
+  ];
+  for (const field of required) {
+    if (!b[field]) {
+      return res.status(400).json({ success: false, message: `กรุณากรอกข้อมูลให้ครบถ้วน (${field})` });
+    }
+  }
+
+  try {
+    const pool = getPool(req);
+    const serviceCategory = VEHICLE_CATEGORY_MAP[b.vehicle_type] || "FOOD_DELIVERY";
+    const existRes = await pool.query(
+      `SELECT shipper_id, approval_status FROM shipper_profiles WHERE account_id = $1 LIMIT 1`,
+      [b.account_id]
+    );
+
+    if (existRes.rowCount > 0) {
+      // กรณีส่งคำขอแก้ไข (RESUBMITTED) หรืออัปเดตเอกสารที่หมดอายุ
+      const curStatus = existRes.rows[0].approval_status;
+      const nextStatus = curStatus === "ACTIVE" ? "ACTIVE" : "PENDING_REVIEW";
+      const nextAppType = curStatus === "NEEDS_REVISION" ? "RESUBMITTED" : "NEW";
+
+      const upd = await pool.query(
+        `UPDATE shipper_profiles SET
+            citizen_id = $1, full_name = $2, phone = $3, avatar_url = COALESCE($4, avatar_url),
+            license_type = $5, license_no = $6, license_expiry_date = $7::date, license_image_url = $8,
+            vehicle_type = $9, service_category = $10, vehicle_brand = $11, vehicle_model = $12,
+            vehicle_reg_year = $13, vehicle_reg_type = $14, license_plate = $15, license_plate_province = $16,
+            vehicle_img_front = $17, vehicle_img_left = $18, vehicle_img_right = $19, vehicle_img_back = $20,
+            tax_expiry_date = $21::date, tax_image_url = $22, prb_expiry_date = $23::date, prb_image_url = $24,
+            equipment_shipping_address = COALESCE($25, equipment_shipping_address),
+            application_type = $26, approval_status = $27, updated_at = NOW()
+         WHERE account_id = $28
+         RETURNING *`,
+        [
+          b.citizen_id, b.full_name, b.phone || "", b.avatar_url || null,
+          b.license_type, b.license_no || "", b.license_expiry_date, b.license_image_url,
+          b.vehicle_type, serviceCategory, b.vehicle_brand, b.vehicle_model || "",
+          parseInt(b.vehicle_reg_year, 10), b.vehicle_reg_type, b.license_plate, b.license_plate_province || "",
+          b.vehicle_img_front, b.vehicle_img_left, b.vehicle_img_right, b.vehicle_img_back,
+          b.tax_expiry_date, b.tax_image_url, b.prb_expiry_date, b.prb_image_url,
+          b.equipment_shipping_address || null,
+          nextAppType, nextStatus, b.account_id,
+        ]
+      );
+      return res.json({ success: true, message: "ส่งข้อมูลแก้ไขเรียบร้อยแล้ว รอเจ้าหน้าที่ตรวจสอบ", shipper: upd.rows[0] });
+    }
+
+    // สร้างรหัสผู้ใช้งานระบบรถส่ง เช่น BRS-2569-4821
+    const shipperCode = `BRS-${getThaiYearBE()}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const ins = await pool.query(
+      `INSERT INTO shipper_profiles (
+          shipper_code, account_id, citizen_id, full_name, phone, avatar_url,
+          license_type, license_no, license_expiry_date, license_image_url,
+          vehicle_type, service_category, vehicle_brand, vehicle_model,
+          vehicle_reg_year, vehicle_reg_type, license_plate, license_plate_province,
+          vehicle_img_front, vehicle_img_left, vehicle_img_right, vehicle_img_back,
+          tax_expiry_date, tax_image_url, prb_expiry_date, prb_image_url,
+          equipment_shipping_address, application_type, approval_status
+       ) VALUES (
+          $1,$2,$3,$4,$5,$6,$7,$8,$9::date,$10,
+          $11,$12,$13,$14,$15,$16,$17,$18,
+          $19,$20,$21,$22,$23::date,$24,$25::date,$26,
+          $27,'NEW','PENDING_REVIEW'
+       ) RETURNING *`,
+      [
+        shipperCode, b.account_id, b.citizen_id, b.full_name, b.phone || "", b.avatar_url || null,
+        b.license_type, b.license_no || "", b.license_expiry_date, b.license_image_url,
+        b.vehicle_type, serviceCategory, b.vehicle_brand, b.vehicle_model || "",
+        parseInt(b.vehicle_reg_year, 10), b.vehicle_reg_type, b.license_plate, b.license_plate_province || "",
+        b.vehicle_img_front, b.vehicle_img_left, b.vehicle_img_right, b.vehicle_img_back,
+        b.tax_expiry_date, b.tax_image_url, b.prb_expiry_date, b.prb_image_url,
+        b.equipment_shipping_address || "",
+      ]
+    );
+    res.json({ success: true, message: "ส่งคำขอลงทะเบียนบ้านเรา Shipper เรียบร้อยแล้ว", shipper: ins.rows[0] });
+  } catch (err) {
+    console.error("POST /shipper/register error:", err);
+    res.status(500).json({ success: false, message: err.message || "ลงทะเบียนไม่สำเร็จ" });
+  }
+});
+
+// ============================================================================
+// 3. ชำระค่าสมัครแรกเข้า (3,500) และต่ออายุรายปี (500) ผ่าน Banrao Wallet
+// ============================================================================
+router.post("/shipper/pay-registration", async (req, res) => {
+  const { account_id, equipment_shipping_address } = req.body || {};
+  if (!account_id) return res.status(400).json({ success: false, message: "ต้องระบุ account_id" });
+
+  const pool = getPool(req);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const pRes = await client.query(`SELECT * FROM shipper_profiles WHERE account_id = $1 FOR UPDATE`, [account_id]);
+    if (pRes.rowCount === 0) throw new Error("ไม่พบข้อมูลการสมัคร Shipper");
+    const shipper = pRes.rows[0];
+    if (shipper.approval_status !== "APPROVED_WAITING_PAYMENT") {
+      throw new Error("คำขอของคุณยังไม่อยู่ในสถานะรอชำระค่าสมัคร");
+    }
+
+    const sRes = await client.query(`SELECT registration_fee FROM sys_shipper_settings WHERE setting_key = 'GLOBAL_SHIPPER_CONFIG' LIMIT 1`);
+    const fee = Number(sRes.rows[0]?.registration_fee || 3500);
+
+    const wRes = await client.query(
+      `SELECT wallet_id, balance FROM wallets
+       WHERE account_id = $1 AND (status IS NULL OR status = 'ACTIVE')
+       ORDER BY CASE WHEN owner_type IN ('PERSONAL','USER','CITIZEN') THEN 0 ELSE 1 END, created_at ASC
+       LIMIT 1 FOR UPDATE`,
+      [account_id]
+    );
+    if (wRes.rowCount === 0) throw new Error("ไม่พบกระเป๋า Banrao Wallet");
+    const wallet = wRes.rows[0];
+    const balBefore = Number(wallet.balance || 0);
+    if (balBefore < fee) throw new Error(`ยอดเงินในกระเป๋าไม่พอ (ต้องชำระ ฿${fee.toLocaleString()})`);
+
+    const balAfter = Number((balBefore - fee).toFixed(2));
+    const txRef = `SHP-REG-${shipper.shipper_code}-${Date.now().toString().slice(-4)}`;
+
+    await client.query(`UPDATE wallets SET balance = $1, updated_at = NOW() WHERE wallet_id = $2`, [balAfter, wallet.wallet_id]);
+    await client.query(
+      `INSERT INTO wallet_transactions (
+          wallet_id, account_id, tx_ref, tx_type, direction,
+          amount, balance_before, balance_after,
+          reference_type, reference_id, counterparty_name, description, status, created_by
+       ) VALUES ($1,$2,$3,'SHIPPER_REGISTRATION','OUT',$4,$5,$6,'SHIPPER',$7,'ระบบบ้านเรา Shipper',$8,'COMPLETED',$2)`,
+      [
+        wallet.wallet_id, String(account_id), txRef, fee, balBefore, balAfter,
+        String(shipper.shipper_id),
+        `ชำระค่าสมัครบ้านเรา Shipper (${shipper.shipper_code}) พร้อมชุดอุปกรณ์จัดส่งถึงบ้าน`,
+      ]
+    );
+
+    const upd = await client.query(
+      `UPDATE shipper_profiles
+       SET registration_fee_paid = TRUE,
+           registration_paid_at = NOW(),
+           registration_tx_ref = $1,
+           equipment_shipping_address = COALESCE($2, equipment_shipping_address),
+           system_expiry_date = ((NOW() AT TIME ZONE 'Asia/Bangkok')::date + INTERVAL '1 year')::date,
+           approval_status = 'ACTIVE',
+           updated_at = NOW()
+       WHERE shipper_id = $3
+       RETURNING *`,
+      [txRef, equipment_shipping_address || null, shipper.shipper_id]
+    );
+
+    await client.query("COMMIT");
+    res.json({ success: true, message: "ชำระค่าสมัครเรียบร้อย! เปิดใช้งานระบบรับงานแล้ว", shipper: upd.rows[0], wallet_balance: balAfter });
+  } catch (err) {
+    await client.query("ROLLBACK");
+    res.status(400).json({ success: false, message: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+// ============================================================================
+// 4. Admin Portal: ตั้งค่าราคา/กติกา, ปรับรัศมีด้วย PIN, ตรวจคำขอแบบ Checklist
+// ============================================================================
+router.get("/admin/shipper/settings", async (req, res) => {
+  try {
+    const pool = getPool(req);
+    const [sRes, rRes] = await Promise.all([
+      pool.query(`SELECT * FROM sys_shipper_settings WHERE setting_key = 'GLOBAL_SHIPPER_CONFIG' LIMIT 1`),
+      pool.query(`SELECT * FROM sys_shipper_radius_rules WHERE is_active = TRUE ORDER BY province_name, amphoe_name, tambon_name`),
+    ]);
+    res.json({ success: true, settings: sRes.rows[0], radius_rules: rRes.rows });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "โหลดตั้งค่า Shipper ไม่สำเร็จ" });
+  }
+});
+
+router.put("/admin/shipper/settings", async (req, res) => {
+  try {
+    const pool = getPool(req);
+    const b = req.body || {};
+    const { rows } = await pool.query(
+      `UPDATE sys_shipper_settings SET
+          registration_fee = COALESCE($1, registration_fee),
+          annual_renewal_fee = COALESCE($2, annual_renewal_fee),
+          max_complaints_before_ban = COALESCE($3, max_complaints_before_ban),
+          max_cancels_per_month = COALESCE($4, max_cancels_per_month),
+          cancel_ban_days = COALESCE($5, cancel_ban_days),
+          default_radius_km = COALESCE($6, default_radius_km),
+          expiry_alert_days = COALESCE($7, expiry_alert_days),
+          updated_by = $8, updated_at = NOW()
+       WHERE setting_key = 'GLOBAL_SHIPPER_CONFIG'
+       RETURNING *`,
+      [
+        b.registration_fee, b.annual_renewal_fee, b.max_complaints_before_ban,
+        b.max_cancels_per_month, b.cancel_ban_days, b.default_radius_km,
+        b.expiry_alert_days, String(b.updated_by || "ADMIN"),
+      ]
+    );
+    res.json({ success: true, settings: rows[0] });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "บันทึกตั้งค่าไม่สำเร็จ" });
+  }
+});
+
+// ปรับรัศมีการมองเห็นตาม จังหวัด/อำเภอ/ตำบล (บังคับตรวจ PIN Admin)
+router.post("/admin/shipper/radius-rules", async (req, res) => {
+  const { scope_level, province_name, amphoe_name = "", tambon_name = "", radius_km, admin_account_id, admin_pin } = req.body || {};
+  if (!scope_level || !province_name || !radius_km || !admin_pin) {
+    return res.status(400).json({ success: false, message: "กรุณาระบุพื้นที่ รัศมี และรหัส PIN Admin" });
+  }
+  const pool = getPool(req);
+  const client = await pool.connect();
+  try {
+    const okPin = await verifyAdminPin(client, admin_account_id, admin_pin);
+    if (!okPin) return res.status(403).json({ success: false, message: "รหัส PIN Admin ไม่ถูกต้อง" });
+
+    const { rows } = await client.query(
+      `INSERT INTO sys_shipper_radius_rules (scope_level, province_name, amphoe_name, tambon_name, radius_km, updated_by_admin_id, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,NOW())
+       ON CONFLICT (scope_level, province_name, amphoe_name, tambon_name)
+       DO UPDATE SET radius_km = EXCLUDED.radius_km, updated_by_admin_id = EXCLUDED.updated_by_admin_id, updated_at = NOW()
+       RETURNING *`,
+      [scope_level, province_name, amphoe_name, tambon_name, Number(radius_km), String(admin_account_id || "ADMIN")]
+    );
+    res.json({ success: true, rule: rows[0] });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+// ดึงรายการคำขอสมัคร (แยกคำขอใหม่ NEW / คำขอแก้ไข RESUBMITTED)
+router.get("/admin/shipper/applications", async (req, res) => {
+  try {
+    const pool = getPool(req);
+    const { application_type, approval_status } = req.query;
+    const conds = [];
+    const params = [];
+    if (application_type) {
+      params.push(application_type);
+      conds.push(`application_type = $${params.length}`);
+    }
+    if (approval_status) {
+      params.push(approval_status);
+      conds.push(`approval_status = $${params.length}`);
+    }
+    const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
+    const { rows } = await pool.query(`SELECT * FROM shipper_profiles ${where} ORDER BY updated_at DESC`, params);
+    res.json({ success: true, applications: rows });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "โหลดคำขอสมัครไม่สำเร็จ" });
+  }
+});
+
+// Admin ตรวจเอกสารแบบ Checklist (ส่งกลับแก้ไข หรือ อนุมัติรอชำระเงิน 3,500)
+router.post("/admin/shipper/applications/:shipper_id/review", async (req, res) => {
+  try {
+    const pool = getPool(req);
+    const { action, review_checklist_json = {}, admin_review_note = "", admin_account_id = "ADMIN" } = req.body || {};
+    const nextStatus = action === "APPROVE" ? "APPROVED_WAITING_PAYMENT" : "NEEDS_REVISION";
+
+    const { rows } = await pool.query(
+      `UPDATE shipper_profiles
+       SET approval_status = $1,
+           review_checklist_json = $2::jsonb,
+           admin_review_note = $3,
+           reviewed_by_admin_id = $4,
+           reviewed_at = NOW(),
+           updated_at = NOW()
+       WHERE shipper_id = $5
+       RETURNING *`,
+      [nextStatus, JSON.stringify(review_checklist_json), admin_review_note, String(admin_account_id), req.params.shipper_id]
+    );
+    res.json({ success: true, shipper: rows[0] });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "บันทึกผลตรวจเอกสารไม่สำเร็จ" });
+  }
+});
+
+// ============================================================================
+// 5. กระดานรับงานแยกตามประเภทรถ + หักเงินประกันสินค้า + ปิดออเดอร์ COMPLETED
+// ============================================================================
+router.get("/shipper/jobs/board", async (req, res) => {
+  try {
+    const pool = getPool(req);
+    const { account_id, category } = req.query;
+
+    const [pRes, sRes] = await Promise.all([
+      pool.query(`SELECT * FROM shipper_profiles WHERE account_id = $1 LIMIT 1`, [account_id]),
+      pool.query(`SELECT * FROM sys_shipper_settings WHERE setting_key = 'GLOBAL_SHIPPER_CONFIG' LIMIT 1`),
+    ]);
+    const shipper = pRes.rows[0] || null;
+    const settings = sRes.rows[0] || { expiry_alert_days: 30, default_radius_km: 15 };
+    const compliance = shipper ? evaluateShipperCompliance(shipper, settings) : { can_accept_jobs: false, blockers: ["ยังไม่ได้ลงทะเบียน Shipper"], warnings: [] };
+
+    // ดึงงานที่เปิดรับ (แยกตามหมวดรถ + รวมงานที่ลูกค้าเรียกตรงถึงคนขับคนนี้)
+    const jobCat = category || shipper?.service_category || "FOOD_DELIVERY";
+    const jobsRes = await pool.query(
+      `SELECT j.*, s.shop_name, s.phone AS shop_phone
+       FROM shipper_job_board j
+       LEFT JOIN shops s ON s.shop_id = j.shop_id
+       WHERE j.status = 'OPEN'
+         AND j.job_category = $1
+         AND (j.preferred_shipper_id IS NULL OR j.preferred_shipper_id = $2::uuid)
+       ORDER BY (CASE WHEN j.preferred_shipper_id = $2::uuid THEN 0 ELSE 1 END), j.created_at DESC
+       LIMIT 50`,
+      [jobCat, shipper?.shipper_id || null]
+    );
+
+    // ดึงงานที่กำลังทำอยู่ของคนขับคนนี้
+    const activeRes = shipper
+      ? await pool.query(
+          `SELECT j.*, s.shop_name, s.phone AS shop_phone
+           FROM shipper_job_board j
+           LEFT JOIN shops s ON s.shop_id = j.shop_id
+           WHERE j.assigned_shipper_id = $1 AND j.status IN ('ACCEPTED','PICKED_UP','DELIVERING')
+           ORDER BY j.accepted_at DESC`,
+          [shipper.shipper_id]
+        )
+      : { rows: [] };
+
+    res.json({ success: true, shipper, compliance, active_jobs: activeRes.rows, open_jobs: jobsRes.rows });
+  } catch (err) {
+    console.error("GET /shipper/jobs/board error:", err);
+    res.status(500).json({ success: false, message: "โหลดกระดานรับงานไม่สำเร็จ" });
+  }
+});
+
+// กดรับงาน -> ตรวจเอกสารหมดอายุ -> หักเงินประกันตามมูลค่าสินค้า -> ออกรหัสรับงาน
+router.post("/shipper/jobs/:job_id/accept", async (req, res) => {
+  const { account_id } = req.body || {};
+  const pool = getPool(req);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+
+    const pRes = await client.query(`SELECT * FROM shipper_profiles WHERE account_id = $1 FOR UPDATE`, [account_id]);
+    if (pRes.rowCount === 0) throw new Error("ไม่พบโปรไฟล์ Shipper ของคุณ");
+    const shipper = pRes.rows[0];
+
+    const sRes = await client.query(`SELECT * FROM sys_shipper_settings WHERE setting_key = 'GLOBAL_SHIPPER_CONFIG' LIMIT 1`);
+    const settings = sRes.rows[0] || {};
+    const comp = evaluateShipperCompliance(shipper, settings);
+    if (!comp.can_accept_jobs) throw new Error(comp.blockers[0]);
+
+    const jRes = await client.query(`SELECT * FROM shipper_job_board WHERE job_id = $1 FOR UPDATE`, [req.params.job_id]);
+    if (jRes.rowCount === 0) throw new Error("ไม่พบงานนี้ในกระดาน");
+    const job = jRes.rows[0];
+    if (job.status !== "OPEN") throw new Error("งานนี้มีผู้รับไปแล้ว");
+
+    // หักเงินประกันตามมูลค่าสินค้า (ล็อกไว้ใน locked_balance ของคนขับ)
+    const collateral = Number(job.item_collateral_amount || 0);
+    let colTxRef = null;
+    if (collateral > 0) {
+      const wRes = await client.query(
+        `SELECT wallet_id, balance, COALESCE(locked_balance, 0) AS locked_balance
+         FROM wallets WHERE account_id = $1 AND (status IS NULL OR status = 'ACTIVE')
+         ORDER BY CASE WHEN owner_type IN ('PERSONAL','USER','CITIZEN') THEN 0 ELSE 1 END, created_at ASC
+         LIMIT 1 FOR UPDATE`,
+        [account_id]
+      );
+      if (wRes.rowCount === 0) throw new Error("ไม่พบกระเป๋า Banrao Wallet");
+      const w = wRes.rows[0];
+      const balBefore = Number(w.balance || 0);
+      if (balBefore < collateral) {
+        throw new Error(`ยอดเงินประกันไม่เพียงพอ (ต้องมีอย่างน้อย ฿${collateral.toLocaleString()} เท่ามูลค่าสินค้า)`);
+      }
+      const balAfter = Number((balBefore - collateral).toFixed(2));
+      const newLocked = Number((Number(w.locked_balance || 0) + collateral).toFixed(2));
+      colTxRef = `COL-LOCK-${job.job_no}`;
+
+      await client.query(`UPDATE wallets SET balance = $1, locked_balance = $2, updated_at = NOW() WHERE wallet_id = $3`, [balAfter, newLocked, w.wallet_id]);
+      await client.query(
+        `INSERT INTO wallet_transactions (
+            wallet_id, account_id, tx_ref, tx_type, direction,
+            amount, balance_before, balance_after,
+            reference_type, reference_id, counterparty_name, description, status, created_by
+         ) VALUES ($1,$2,$3,'SHIPPER_COLLATERAL_HOLD','OUT',$4,$5,$6,'SHIPPER_JOB',$7,'ระบบประกันสินค้าบ้านเรา',$8,'HELD',$2)`,
+        [w.wallet_id, String(account_id), colTxRef, collateral, balBefore, balAfter, String(job.job_id), `กันวงเงินประกันสินค้า งาน #${job.job_no}`]
+      );
+    }
+
+    const verifyCode = String(Math.floor(100000 + Math.random() * 900000));
+    const updJob = await client.query(
+      `UPDATE shipper_job_board
+       SET status = 'ACCEPTED',
+           assigned_shipper_id = $1,
+           assigned_account_id = $2,
+           pickup_verify_code = $3,
+           collateral_tx_ref = $4,
+           collateral_status = $5,
+           accepted_at = NOW(),
+           updated_at = NOW()
+       WHERE job_id = $6
+       RETURNING *`,
+      [shipper.shipper_id, account_id, verifyCode, colTxRef, collateral > 0 ? "LOCKED" : "NONE", job.job_id]
+    );
+
+    await client.query("COMMIT");
+    res.json({ success: true, message: "รับงานสำเร็จ! แสดงรหัสรับงานให้ร้านค้าได้เลย", job: updJob.rows[0], pickup_verify_code: verifyCode });
+  } catch (err) {
+    await client.query("ROLLBACK");
+    res.status(400).json({ success: false, message: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+// ส่งมอบสินค้าถึงมือลูกค้าสำเร็จ -> คืนเงินประกัน + จ่ายค่าส่ง + ปิดออเดอร์เป็น COMPLETED
+router.post("/shipper/jobs/:job_id/complete", async (req, res) => {
+  const { account_id } = req.body || {};
+  const pool = getPool(req);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const jRes = await client.query(`SELECT * FROM shipper_job_board WHERE job_id = $1 FOR UPDATE`, [req.params.job_id]);
+    if (jRes.rowCount === 0) throw new Error("ไม่พบงานนี้");
+    const job = jRes.rows[0];
+    if (String(job.assigned_account_id) !== String(account_id)) throw new Error("คุณไม่ใช่ผู้รับงานนี้");
+    if (job.status === "COMPLETED") throw new Error("งานนี้ส่งสำเร็จไปแล้ว");
+
+    // คืนเงินประกัน + โอนค่าส่งสุทธิเข้ากระเป๋าคนขับ
+    const collateral = job.collateral_status === "LOCKED" ? Number(job.item_collateral_amount || 0) : 0;
+    const earning = Number(job.shipper_net_earning || 0);
+    const totalCredit = Number((collateral + earning).toFixed(2));
+
+    if (totalCredit > 0) {
+      const wRes = await client.query(
+        `SELECT wallet_id, balance, COALESCE(locked_balance, 0) AS locked_balance
+         FROM wallets WHERE account_id = $1 AND (status IS NULL OR status = 'ACTIVE')
+         ORDER BY CASE WHEN owner_type IN ('PERSONAL','USER','CITIZEN') THEN 0 ELSE 1 END, created_at ASC
+         LIMIT 1 FOR UPDATE`,
+        [account_id]
+      );
+      if (wRes.rowCount > 0) {
+        const w = wRes.rows[0];
+        const balBefore = Number(w.balance || 0);
+        const balAfter = Number((balBefore + totalCredit).toFixed(2));
+        const newLocked = Math.max(0, Number((Number(w.locked_balance || 0) - collateral).toFixed(2)));
+        await client.query(`UPDATE wallets SET balance = $1, locked_balance = $2, updated_at = NOW() WHERE wallet_id = $3`, [balAfter, newLocked, w.wallet_id]);
+        await client.query(
+          `INSERT INTO wallet_transactions (
+              wallet_id, account_id, tx_ref, tx_type, direction,
+              amount, balance_before, balance_after,
+              reference_type, reference_id, counterparty_name, description, status, created_by
+           ) VALUES ($1,$2,$3,'SHIPPER_JOB_COMPLETE','IN',$4,$5,$6,'SHIPPER_JOB',$7,'ระบบบ้านเรา Shipper',$8,'COMPLETED',$2)`,
+          [w.wallet_id, String(account_id), `JOB-DONE-${job.job_no}`, totalCredit, balBefore, balAfter, String(job.job_id), `คืนเงินประกัน ฿${collateral} + ค่าจัดส่ง ฿${earning} งาน #${job.job_no}`]
+        );
+      }
+    }
+
+    await client.query(
+      `UPDATE shipper_job_board SET status = 'COMPLETED', collateral_status = 'RELEASED', completed_at = NOW(), updated_at = NOW() WHERE job_id = $1`,
+      [job.job_id]
+    );
+    await client.query(`UPDATE shipper_profiles SET completed_jobs_count = completed_jobs_count + 1, updated_at = NOW() WHERE shipper_id = $1`, [job.assigned_shipper_id]);
+
+    // อัปเดตสถานะออเดอร์ร้านค้าเป็น COMPLETED อัตโนมัติ (ถ้าผูกกับ shop_orders)
+    if (job.ref_order_id) {
+      await client.query(`UPDATE shop_orders SET status = 'COMPLETED', updated_at = NOW() WHERE order_id::text = $1`, [String(job.ref_order_id)]);
+    }
+
+    await client.query("COMMIT");
+    res.json({ success: true, message: "ส่งสินค้าสำเร็จ! คืนเงินประกันและโอนค่าส่งเข้ากระเป๋าแล้ว" });
+  } catch (err) {
+    await client.query("ROLLBACK");
+    res.status(400).json({ success: false, message: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+// ยกเลิกงานหลังรับ (กันตกลงกันเองหนี GP: ครบ 3 ครั้ง/เดือน แบน 1 เดือน)
+router.post("/shipper/jobs/:job_id/cancel", async (req, res) => {
+  const { account_id, reason = "ยกเลิกงานหลังกดรับ" } = req.body || {};
+  const pool = getPool(req);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const jRes = await client.query(`SELECT * FROM shipper_job_board WHERE job_id = $1 FOR UPDATE`, [req.params.job_id]);
+    if (jRes.rowCount === 0) throw new Error("ไม่พบงานนี้");
+    const job = jRes.rows[0];
+    if (String(job.assigned_account_id) !== String(account_id)) throw new Error("คุณไม่มีสิทธิ์ยกเลิกงานนี้");
+
+    // คืนเงินประกันและเปิดงานกลับสู่กระดาน
+    if (job.collateral_status === "LOCKED" && Number(job.item_collateral_amount) > 0) {
+      const col = Number(job.item_collateral_amount);
+      await client.query(
+        `UPDATE wallets SET balance = balance + $1, locked_balance = GREATEST(0, COALESCE(locked_balance,0) - $1), updated_at = NOW()
+         WHERE account_id = $2 AND (status IS NULL OR status = 'ACTIVE')`,
+        [col, account_id]
+      );
+    }
+
+    await client.query(
+      `UPDATE shipper_job_board
+       SET status = 'OPEN', assigned_shipper_id = NULL, assigned_account_id = NULL,
+           pickup_verify_code = NULL, collateral_status = 'NONE', updated_at = NOW()
+       WHERE job_id = $1`,
+      [job.job_id]
+    );
+
+    await client.query(
+      `INSERT INTO shipper_cancellation_logs (shipper_id, job_id, reason) VALUES ($1,$2,$3)`,
+      [job.assigned_shipper_id, job.job_id, reason]
+    );
+
+    const monthStr = getThaiTodayYMD().slice(0, 7);
+    const cntRes = await client.query(
+      `SELECT COUNT(*)::int AS cnt FROM shipper_cancellation_logs WHERE shipper_id = $1 AND cancelled_month_th = $2`,
+      [job.assigned_shipper_id, monthStr]
+    );
+    const sRes = await client.query(`SELECT max_cancels_per_month, cancel_ban_days FROM sys_shipper_settings WHERE setting_key = 'GLOBAL_SHIPPER_CONFIG' LIMIT 1`);
+    const maxCancels = Number(sRes.rows[0]?.max_cancels_per_month || 3);
+    const banDays = Number(sRes.rows[0]?.cancel_ban_days || 30);
+    const cancelsThisMonth = cntRes.rows[0].cnt;
+
+    let banned = false;
+    if (cancelsThisMonth >= maxCancels) {
+      banned = true;
+      await client.query(
+        `UPDATE shipper_profiles
+         SET monthly_cancel_count = $1,
+             approval_status = 'SUSPENDED',
+             suspended_until = NOW() + ($2 || ' days')::interval,
+             ban_reason = $3,
+             updated_at = NOW()
+         WHERE shipper_id = $4`,
+        [cancelsThisMonth, String(banDays), `ยกเลิกงานครบ ${cancelsThisMonth} ครั้งในเดือนเดียว (ระงับ ${banDays} วัน)`, job.assigned_shipper_id]
+      );
+    } else {
+      await client.query(`UPDATE shipper_profiles SET monthly_cancel_count = $1, updated_at = NOW() WHERE shipper_id = $2`, [cancelsThisMonth, job.assigned_shipper_id]);
+    }
+
+    await client.query("COMMIT");
+    res.json({
+      success: true,
+      cancels_this_month: cancelsThisMonth,
+      banned,
+      message: banned
+        ? `ยกเลิกงานครบ ${maxCancels} ครั้งในเดือนนี้ ระบบระงับสิทธิ์รับงาน ${banDays} วัน`
+        : `ยกเลิกงานแล้ว (เดือนนี้ยกเลิกไปแล้ว ${cancelsThisMonth}/${maxCancels} ครั้ง)`,
+    });
+  } catch (err) {
+    await client.query("ROLLBACK");
+    res.status(400).json({ success: false, message: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+// ============================================================================
+// 6. ประวัติรับงาน, ให้คะแนน/ร้องเรียน (3 ครั้งตัดสิทธิ์), และผู้ให้บริการที่พอใจ
+// ============================================================================
+router.get("/shipper/jobs/history", async (req, res) => {
+  try {
+    const pool = getPool(req);
+    const { account_id } = req.query;
+    const { rows } = await pool.query(
+      `SELECT j.*, r.rating, r.is_complaint, r.comment AS review_comment
+       FROM shipper_job_board j
+       LEFT JOIN shipper_reviews_complaints r ON r.job_id = j.job_id
+       WHERE j.assigned_account_id = $1 AND j.status IN ('COMPLETED','CANCELLED')
+       ORDER BY j.updated_at DESC LIMIT 50`,
+      [account_id]
+    );
+    res.json({ success: true, history: rows });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "โหลดประวัติงานไม่สำเร็จ" });
+  }
+});
+
+router.post("/shipper/jobs/:job_id/review", async (req, res) => {
+  const { customer_account_id, rating = 5, is_complaint = false, comment = "" } = req.body || {};
+  const pool = getPool(req);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const jRes = await client.query(`SELECT assigned_shipper_id FROM shipper_job_board WHERE job_id = $1`, [req.params.job_id]);
+    if (jRes.rowCount === 0 || !jRes.rows[0].assigned_shipper_id) throw new Error("ไม่พบข้อมูลผู้ให้บริการของงานนี้");
+    const shipperId = jRes.rows[0].assigned_shipper_id;
+
+    await client.query(
+      `INSERT INTO shipper_reviews_complaints (job_id, shipper_id, customer_account_id, rating, is_complaint, comment)
+       VALUES ($1,$2,$3,$4,$5,$6)`,
+      [req.params.job_id, shipperId, customer_account_id, Math.min(5, Math.max(1, Number(rating))), Boolean(is_complaint), comment]
+    );
+
+    const statRes = await client.query(
+      `SELECT AVG(rating)::numeric(3,2) AS avg_r, COUNT(*)::int AS cnt_r,
+              COUNT(*) FILTER (WHERE is_complaint = TRUE)::int AS comp_cnt
+       FROM shipper_reviews_complaints WHERE shipper_id = $1`,
+      [shipperId]
+    );
+    const sRes = await client.query(`SELECT max_complaints_before_ban FROM sys_shipper_settings WHERE setting_key = 'GLOBAL_SHIPPER_CONFIG' LIMIT 1`);
+    const maxComp = Number(sRes.rows[0]?.max_complaints_before_ban || 3);
+    const { avg_r, cnt_r, comp_cnt } = statRes.rows[0];
+
+    const isBanned = comp_cnt >= maxComp;
+    await client.query(
+      `UPDATE shipper_profiles
+       SET rating_avg = $1, rating_count = $2, complaint_count = $3,
+           approval_status = CASE WHEN $4 THEN 'BANNED' ELSE approval_status END,
+           ban_reason = CASE WHEN $4 THEN 'ถูกร้องเรียนพฤติกรรมไม่ดีครบ ' || $3 || ' ครั้ง' ELSE ban_reason END,
+           updated_at = NOW()
+       WHERE shipper_id = $5`,
+      [avg_r, cnt_r, comp_cnt, isBanned, shipperId]
+    );
+
+    await client.query("COMMIT");
+    res.json({ success: true, rating_avg: avg_r, complaint_count: comp_cnt, banned: isBanned });
+  } catch (err) {
+    await client.query("ROLLBACK");
+    res.status(400).json({ success: false, message: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+router.post("/shipper/favorites/toggle", async (req, res) => {
+  try {
+    const pool = getPool(req);
+    const { customer_account_id, shipper_id } = req.body || {};
+    const exist = await pool.query(
+      `SELECT fav_id FROM shipper_favorite_drivers WHERE customer_account_id = $1 AND shipper_id = $2`,
+      [customer_account_id, shipper_id]
+    );
+    if (exist.rowCount > 0) {
+      await pool.query(`DELETE FROM shipper_favorite_drivers WHERE fav_id = $1`, [exist.rows[0].fav_id]);
+      return res.json({ success: true, is_favorite: false });
+    }
+    await pool.query(
+      `INSERT INTO shipper_favorite_drivers (customer_account_id, shipper_id) VALUES ($1,$2)`,
+      [customer_account_id, shipper_id]
+    );
+    res.json({ success: true, is_favorite: true });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "บันทึกผู้ให้บริการที่พอใจไม่สำเร็จ" });
+  }
+});
+
+module.exports = router;
