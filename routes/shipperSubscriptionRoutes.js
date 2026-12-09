@@ -181,6 +181,7 @@ router.get("/shipper/my-profile", async (req, res) => {
     });
   }
 });
+
 async function updateShipperSubscriptionAfterPayment(db, params) {
   const {
     accountId,
@@ -190,61 +191,53 @@ async function updateShipperSubscriptionAfterPayment(db, params) {
     slipUrl,
   } = params;
 
-  const updateCandidates = [
-    {
-      sql: `UPDATE shipper_profiles
-            SET approval_status = 'ACTIVE',
-                registration_fee_paid = TRUE,
-                subscription_started_at = COALESCE(subscription_started_at, NOW()),
-                subscription_expires_at = $1,
-                shipping_address = COALESCE(NULLIF($2, ''), shipping_address),
-                last_payment_method = $3,
-                last_payment_slip_url = COALESCE(NULLIF($4, ''), last_payment_slip_url)
-            WHERE account_id::text = $5
-            RETURNING *`,
-      values: [expiresIso, shippingAddress, paymentMethod, slipUrl, accountId],
-    },
-    {
-      sql: `UPDATE shipper_profiles
-            SET approval_status = 'ACTIVE',
-                registration_fee_paid = TRUE,
-                subscription_started_at = COALESCE(subscription_started_at, NOW()),
-                subscription_expires_at = $1
-            WHERE account_id::text = $2
-            RETURNING *`,
-      values: [expiresIso, accountId],
-    },
-    {
-      sql: `UPDATE shipper_profiles
-            SET approval_status = 'ACTIVE',
-                registration_fee_paid = TRUE
-            WHERE account_id::text = $1
-            RETURNING *`,
-      values: [accountId],
-    },
-    {
-      sql: `UPDATE shipper_profiles
-            SET approval_status = 'ACTIVE'
-            WHERE account_id::text = $1
-            RETURNING *`,
-      values: [accountId],
-    },
-  ];
+  // ตรวจสอบคอลัมน์ที่มีอยู่จริงในตาราง shipper_profiles
+  const colRes = await db.query(
+    `SELECT column_name
+     FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = 'shipper_profiles'`
+  );
+  const existingCols = new Set(colRes.rows.map((r) => r.column_name));
 
-  let lastErr = null;
-  for (const candidate of updateCandidates) {
-    try {
-      const res = await db.query(candidate.sql, candidate.values);
-      if (res?.rows?.length) return res.rows[0];
-    } catch (err) {
-      lastErr = err;
-      // code '42703' = undefined_column ใน PostgreSQL ให้ลองชุดคอลัมน์ถัดไป
-      if (err?.code === "42703") continue;
-      throw err;
-    }
+  const setClauses = ["approval_status = 'ACTIVE'"];
+  const values = [];
+  let idx = 1;
+
+  if (existingCols.has("registration_fee_paid")) {
+    setClauses.push("registration_fee_paid = TRUE");
+  }
+  if (existingCols.has("subscription_started_at")) {
+    setClauses.push("subscription_started_at = COALESCE(subscription_started_at, NOW())");
+  }
+  if (existingCols.has("subscription_expires_at")) {
+    setClauses.push(`subscription_expires_at = $${idx++}`);
+    values.push(expiresIso);
+  }
+  if (existingCols.has("shipping_address") && shippingAddress) {
+    setClauses.push(`shipping_address = $${idx++}`);
+    values.push(shippingAddress);
+  }
+  if (existingCols.has("last_payment_method") && paymentMethod) {
+    setClauses.push(`last_payment_method = $${idx++}`);
+    values.push(paymentMethod);
+  }
+  if (existingCols.has("last_payment_slip_url") && slipUrl) {
+    setClauses.push(`last_payment_slip_url = $${idx++}`);
+    values.push(slipUrl);
   }
 
-  throw lastErr || new Error("ไม่สามารถอัปเดตสถานะผู้สมัคร Shipper ได้");
+  values.push(accountId);
+
+  const sql = `UPDATE shipper_profiles
+               SET ${setClauses.join(", ")}
+               WHERE account_id::text = $${idx}
+               RETURNING *`;
+
+  const res = await db.query(sql, values);
+  if (!res?.rows?.length) {
+    throw new Error("ไม่พบข้อมูลผู้สมัคร Shipper สำหรับอัปเดตสถานะ");
+  }
+  return res.rows[0];
 }
 
 // =====================================================================
