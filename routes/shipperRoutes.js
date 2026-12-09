@@ -1098,4 +1098,35 @@ router.get("/shipper/customer/active-deliveries", async (req, res) => {
   }
 });
 
+
+// ดึงตัวเลือก Master สำหรับ Dropdown หน้าลงทะเบียน Shipper
+router.get("/shipper/master-options", async (req, res) => {
+  try {
+    const pool = getPool(req);
+    const { rows } = await pool.query(
+      `SELECT option_id, option_group, option_code, option_label, extra_meta, sort_order
+       FROM shipper_master_options
+       WHERE is_active = TRUE
+       ORDER BY option_group, sort_order ASC, option_id ASC`
+    );
+
+    const grouped = {
+      LICENSE_TYPE: [],
+      VEHICLE_TYPE: [],
+      VEHICLE_BRAND: [],
+      REG_TYPE: [],
+    };
+
+    rows.forEach((r) => {
+      if (!grouped[r.option_group]) grouped[r.option_group] = [];
+      grouped[r.option_group].push(r);
+    });
+
+    res.json({ success: true, options: rows, grouped });
+  } catch (err) {
+    console.error("GET /shipper/master-options error:", err);
+    res.status(500).json({ success: false, message: "โหลดตัวเลือกไม่สำเร็จ" });
+  }
+});
+
 module.exports = router;
