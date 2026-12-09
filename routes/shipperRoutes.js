@@ -204,36 +204,6 @@ router.get("/shipper/lookup-citizen", async (req, res) => {
   }
 });
 
-// ============================================================================
-// 2. ลงทะเบียน / ส่งคำขอแก้ไข บ้านเรา Shipper + ดูสถานะของตนเอง
-// ============================================================================
-router.get("/shipper/my-profile", async (req, res) => {
-  try {
-    const pool = getPool(req);
-    const { account_id } = req.query;
-    if (!account_id) return res.status(400).json({ success: false, message: "ต้องระบุ account_id" });
-
-    const [pRes, sRes] = await Promise.all([
-      pool.query(`SELECT * FROM shipper_profiles WHERE account_id = $1 LIMIT 1`, [account_id]),
-      pool.query(`SELECT * FROM sys_shipper_settings WHERE setting_key = 'GLOBAL_SHIPPER_CONFIG' LIMIT 1`),
-    ]);
-    const settings = sRes.rows[0] || {
-      registration_fee: 3500,
-      annual_renewal_fee: 500,
-      expiry_alert_days: 30,
-    };
-
-    if (pRes.rowCount === 0) {
-      return res.json({ success: true, shipper: null, settings });
-    }
-    const shipper = pRes.rows[0];
-    const compliance = evaluateShipperCompliance(shipper, settings);
-    res.json({ success: true, shipper, compliance, settings });
-  } catch (err) {
-    console.error("GET /shipper/my-profile error:", err);
-    res.status(500).json({ success: false, message: "โหลดข้อมูล Shipper ไม่สำเร็จ" });
-  }
-});
 
 router.post("/shipper/register", async (req, res) => {
   const b = req.body || {};
@@ -1389,7 +1359,6 @@ function calcMeterDeliveryPricing(distanceMeters, settings) {
     eta_minutes: etaMinutes,
   };
 }
-
 // ============================================================================
 // 8. ร้านค้ากด "แพ็คเสร็จ -> ส่งเข้ากระดานไรเดอร์" (ดึงข้อมูลร้านเต็ม + คิดค่าส่งเป็นเมตร)
 // ============================================================================
@@ -1829,4 +1798,5 @@ router.get("/admin/shipper/monitor-overview", async (req, res) => {
     });
   }
 });
+
 module.exports = router;
