@@ -15217,6 +15217,8 @@ app.get('/api/shop/user-context', async (req, res) => {
         return res.status(500).json({ success: false, message: err.message });
     }
 });
+
+
 // 4. ดึงร้านค้าที่อนุมัติแล้ว (รองรับทั้งโหมด "ใกล้ฉัน", โหมด "ทั้งหมด/แผนที่ภาพรวม", และแสดงร้านของเจ้าของเสมอ)
 app.get('/api/shops/nearby', async (req, res) => {
     const rawLat = req.query.lat;
