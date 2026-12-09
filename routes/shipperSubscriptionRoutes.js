@@ -15,7 +15,6 @@ const getPool = (req) => {
   return fallbackPool;
 };
 
-// 1. ดึงโปรไฟล์ + สถานะชำระเงิน + อายุ 1 ปี + บทบาทธุรกิจสำหรับ Smart Bottom Navbar
 router.get("/shipper/my-profile", async (req, res) => {
   try {
     const pool = getPool(req);
@@ -25,8 +24,8 @@ router.get("/shipper/my-profile", async (req, res) => {
     }
 
     const [profileRes, settingsRes] = await Promise.all([
-      pool.query(`SELECT * FROM shipper_profiles WHERE account_id = $1 LIMIT 1`, [account_id]),
-      pool.query(`SELECT * FROM sys_shipper_settings ORDER BY id ASC LIMIT 1`),
+      pool.query("SELECT * FROM shipper_profiles WHERE account_id = $1 LIMIT 1", [String(account_id)]),
+      pool.query("SELECT * FROM sys_shipper_settings ORDER BY id ASC LIMIT 1"),
     ]);
 
     const shipper = profileRes.rows[0] || null;
@@ -39,19 +38,29 @@ router.get("/shipper/my-profile", async (req, res) => {
 
     let hasShop = false;
     let hasHotel = false;
+
     try {
       const shopCheck = await pool.query(
-        `SELECT 1 FROM shops WHERE owner_account_id = $1 AND status = 'ACTIVE' LIMIT 1`,
-        [account_id]
+        "SELECT 1 FROM shops WHERE owner_account_id::text = $1 AND status = 'ACTIVE' LIMIT 1",
+        [String(account_id)]
       );
       hasShop = shopCheck.rowCount > 0;
     } catch {
-      // ignore
+      try {
+        const shopCheckAlt = await pool.query(
+          "SELECT 1 FROM shops WHERE account_id::text = $1 LIMIT 1",
+          [String(account_id)]
+        );
+        hasShop = shopCheckAlt.rowCount > 0;
+      } catch {
+        // ignore
+      }
     }
+
     try {
       const hotelCheck = await pool.query(
-        `SELECT 1 FROM accommodations WHERE owner_account_id = $1 AND status = 'ACTIVE' LIMIT 1`,
-        [account_id]
+        "SELECT 1 FROM accommodations WHERE owner_account_id::text = $1 AND status = 'ACTIVE' LIMIT 1",
+        [String(account_id)]
       );
       hasHotel = hotelCheck.rowCount > 0;
     } catch {
@@ -90,7 +99,8 @@ router.get("/shipper/my-profile", async (req, res) => {
         const daysLeft = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
         subscription.days_remaining = daysLeft;
         subscription.is_expired = daysLeft <= 0;
-        subscription.is_expiring_soon = daysLeft > 0 && daysLeft <= 30;
+        const alertDays = Number(settings?.expiry_alert_days || 30);
+        subscription.is_expiring_soon = daysLeft > 0 && daysLeft <= alertDays;
       }
     }
 
@@ -117,7 +127,7 @@ router.get("/shipper/my-profile", async (req, res) => {
     });
   } catch (err) {
     console.error("GET /shipper/my-profile error:", err);
-    res.status(500).json({ success: false, message: "โหลดข้อมูลสมาชิกไม่สำเร็จ" });
+    res.status(500).json({ success: false, message: err.message || "โหลดข้อมูลสมาชิกไม่สำเร็จ" });
   }
 });
 
