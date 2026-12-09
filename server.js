@@ -18259,7 +18259,8 @@ app.use("/api", shipperSubscriptionRoutes);
 const shipperRoutes = require("./routes/shipperRoutes");
 app.use("/api", shipperRoutes);
 
-
+app.set("pool", pgPool);
+app.set("pgPool", pgPool);
 
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
