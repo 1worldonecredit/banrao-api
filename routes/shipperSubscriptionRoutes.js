@@ -182,6 +182,7 @@ router.get("/shipper/my-profile", async (req, res) => {
   }
 });
 
+
 async function updateShipperSubscriptionAfterPayment(db, params) {
   const {
     accountId,
@@ -191,7 +192,6 @@ async function updateShipperSubscriptionAfterPayment(db, params) {
     slipUrl,
   } = params;
 
-  // ตรวจสอบคอลัมน์ที่มีอยู่จริงในตาราง shipper_profiles
   const colRes = await db.query(
     `SELECT column_name
      FROM information_schema.columns
@@ -238,6 +238,131 @@ async function updateShipperSubscriptionAfterPayment(db, params) {
     throw new Error("ไม่พบข้อมูลผู้สมัคร Shipper สำหรับอัปเดตสถานะ");
   }
   return res.rows[0];
+}
+
+async function recordCustomerWalletDebit(db, {
+  walletId,
+  accountId,
+  amount,
+  balanceBefore,
+  balanceAfter,
+  txRef,
+  description,
+  referenceId,
+}) {
+  await db.query(
+    `INSERT INTO wallet_transactions (
+      wallet_id,
+      account_id,
+      tx_type,
+      direction,
+      amount,
+      balance_before,
+      balance_after,
+      reference_type,
+      reference_id,
+      description,
+      note,
+      status,
+      tx_ref,
+      created_at
+    ) VALUES (
+      $1, $2, 'SHIPPER_REGISTRATION', 'OUT', $3, $4, $5,
+      'SHIPPER_SUBSCRIPTION', $6, $7, $7, 'COMPLETED', $8, NOW()
+    )`,
+    [
+      walletId,
+      accountId,
+      amount,
+      balanceBefore,
+      balanceAfter,
+      String(referenceId || accountId),
+      description,
+      txRef,
+    ]
+  );
+}
+
+async function recordSystemWalletIncome(db, {
+  amount,
+  txRef,
+  accountId,
+  shipperCode,
+  description,
+  referenceId,
+}) {
+  const sysWalletRes = await db.query(
+    `SELECT * FROM sys_wallets WHERE wallet_code = 'RIDER_REG' FOR UPDATE`
+  );
+  if (!sysWalletRes.rows.length) {
+    // ถ้ายังไม่มีแถว RIDER_REG ใน sys_wallets ให้สร้างอัตโนมัติ
+    await db.query(
+      `INSERT INTO sys_wallets (
+        wallet_code, wallet_name, wallet_group, description,
+        balance, total_in, total_out, is_active, created_at, updated_at
+      ) VALUES (
+        'RIDER_REG',
+        'รายได้ลงทะเบียนคนขับรถส่งสินค้า',
+        'REVENUE',
+        'กระเป๋ารับรายได้ค่าสมัครและต่ออายุระบบ บ้านเรา Shipper',
+        0, 0, 0, TRUE, NOW(), NOW()
+      )`
+    );
+    const retryRes = await db.query(
+      `SELECT * FROM sys_wallets WHERE wallet_code = 'RIDER_REG' FOR UPDATE`
+    );
+    if (!retryRes.rows.length) return;
+    sysWalletRes.rows.push(retryRes.rows[0]);
+  }
+
+  const sw = sysWalletRes.rows[0];
+  const beforeBal = Number(sw.balance || 0);
+  const afterBal = beforeBal + Number(amount || 0);
+
+  await db.query(
+    `UPDATE sys_wallets
+     SET balance = $1,
+         total_in = COALESCE(total_in, 0) + $2,
+         updated_at = NOW()
+     WHERE sys_wallet_id = $3`,
+    [afterBal, amount, sw.sys_wallet_id]
+  );
+
+  await db.query(
+    `INSERT INTO sys_wallet_transactions (
+      sys_wallet_id,
+      wallet_code,
+      tx_ref,
+      direction,
+      category,
+      amount,
+      balance_before,
+      balance_after,
+      reference_type,
+      reference_id,
+      counterparty_account_id,
+      counterparty_name,
+      description,
+      metadata,
+      created_by,
+      created_at
+    ) VALUES (
+      $1, 'RIDER_REG', $2, 'IN', 'RIDER_REG', $3, $4, $5,
+      'SHIPPER_SUBSCRIPTION', $6, $7, $8, $9, $10::jsonb, $7, NOW()
+    )`,
+    [
+      sw.sys_wallet_id,
+      txRef,
+      amount,
+      beforeBal,
+      afterBal,
+      String(referenceId || accountId),
+      accountId,
+      shipperCode || accountId,
+      description,
+      JSON.stringify({ account_id: accountId, shipper_code: shipperCode || null }),
+    ]
+  );
 }
 
 // =====================================================================
@@ -297,10 +422,14 @@ router.post("/shipper/pay-registration", async (req, res) => {
       ? Number(settings.annual_renewal_fee || 500)
       : Number(settings.registration_fee || 3500);
 
+    const txRef = `SHP-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const txDesc = isRenewal
+      ? `ต่ออายุระบบ บ้านเรา Shipper 1 ปี (${currentShipper.shipper_code || currentShipper.license_plate || ""})`
+      : `ค่าสมัครและเปิดใช้งานระบบ บ้านเรา Shipper คันแรก 1 ปี (${currentShipper.shipper_code || currentShipper.license_plate || ""})`;
+
     let walletBalanceAfter = null;
 
     if (paymentMethod === "WALLET") {
-      // TODO [ADJUST_COLUMN]: ปรับชื่อตาราง/คอลัมน์กระเป๋าเงินให้ตรงกับฐานข้อมูลจริงของระบบบ้านเรา
       const walletRes = await client.query(
         "SELECT * FROM wallets WHERE account_id::text = $1 FOR UPDATE",
         [accountId]
@@ -326,11 +455,34 @@ router.post("/shipper/pay-registration", async (req, res) => {
       }
 
       walletBalanceAfter = currentBal - amount;
+
       await client.query(
-        "UPDATE wallets SET balance = $1 WHERE account_id::text = $2",
-        [walletBalanceAfter, accountId]
+        "UPDATE wallets SET balance = $1, updated_at = NOW() WHERE wallet_id = $2",
+        [walletBalanceAfter, walletRow.wallet_id]
       );
+
+      // 1) บันทึกรายการหักเงินลงประวัติกระเป๋าเงินลูกค้า (wallet_transactions)
+      await recordCustomerWalletDebit(client, {
+        walletId: walletRow.wallet_id,
+        accountId,
+        amount,
+        balanceBefore: currentBal,
+        balanceAfter: walletBalanceAfter,
+        txRef,
+        description: txDesc,
+        referenceId: currentShipper.shipper_id || currentShipper.id || accountId,
+      });
     }
+
+    // 2) บันทึกรายได้เข้ากระเป๋าบริษัท RIDER_REG + สมุดบัญชีเดินสะพัดระบบ
+    await recordSystemWalletIncome(client, {
+      amount,
+      txRef,
+      accountId,
+      shipperCode: currentShipper.shipper_code || null,
+      description: txDesc,
+      referenceId: currentShipper.shipper_id || currentShipper.id || accountId,
+    });
 
     const now = new Date();
     const existingExp = currentShipper.subscription_expires_at
@@ -360,6 +512,7 @@ router.post("/shipper/pay-registration", async (req, res) => {
 
     return res.json({
       success: true,
+      tx_ref: txRef,
       message: isRenewal
         ? "ต่ออายุการใช้งานระบบ บ้านเรา Shipper อีก 1 ปีเรียบร้อยแล้ว"
         : "ชำระค่าบริการสำหรับรถคันแรกสำเร็จ เปิดใช้งานระบบ บ้านเรา Shipper 1 ปีเรียบร้อยแล้ว",
