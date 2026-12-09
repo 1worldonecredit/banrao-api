@@ -181,6 +181,71 @@ router.get("/shipper/my-profile", async (req, res) => {
     });
   }
 });
+async function updateShipperSubscriptionAfterPayment(db, params) {
+  const {
+    accountId,
+    expiresIso,
+    shippingAddress,
+    paymentMethod,
+    slipUrl,
+  } = params;
+
+  const updateCandidates = [
+    {
+      sql: `UPDATE shipper_profiles
+            SET approval_status = 'ACTIVE',
+                registration_fee_paid = TRUE,
+                subscription_started_at = COALESCE(subscription_started_at, NOW()),
+                subscription_expires_at = $1,
+                shipping_address = COALESCE(NULLIF($2, ''), shipping_address),
+                last_payment_method = $3,
+                last_payment_slip_url = COALESCE(NULLIF($4, ''), last_payment_slip_url)
+            WHERE account_id::text = $5
+            RETURNING *`,
+      values: [expiresIso, shippingAddress, paymentMethod, slipUrl, accountId],
+    },
+    {
+      sql: `UPDATE shipper_profiles
+            SET approval_status = 'ACTIVE',
+                registration_fee_paid = TRUE,
+                subscription_started_at = COALESCE(subscription_started_at, NOW()),
+                subscription_expires_at = $1
+            WHERE account_id::text = $2
+            RETURNING *`,
+      values: [expiresIso, accountId],
+    },
+    {
+      sql: `UPDATE shipper_profiles
+            SET approval_status = 'ACTIVE',
+                registration_fee_paid = TRUE
+            WHERE account_id::text = $1
+            RETURNING *`,
+      values: [accountId],
+    },
+    {
+      sql: `UPDATE shipper_profiles
+            SET approval_status = 'ACTIVE'
+            WHERE account_id::text = $1
+            RETURNING *`,
+      values: [accountId],
+    },
+  ];
+
+  let lastErr = null;
+  for (const candidate of updateCandidates) {
+    try {
+      const res = await db.query(candidate.sql, candidate.values);
+      if (res?.rows?.length) return res.rows[0];
+    } catch (err) {
+      lastErr = err;
+      // code '42703' = undefined_column ใน PostgreSQL ให้ลองชุดคอลัมน์ถัดไป
+      if (err?.code === "42703") continue;
+      throw err;
+    }
+  }
+
+  throw lastErr || new Error("ไม่สามารถอัปเดตสถานะผู้สมัคร Shipper ได้");
+}
 
 // =====================================================================
 // 2. ชำระค่าสมัครคันแรก / ต่ออายุ 1 ปี (รองรับ WALLET และโอนเงินแนบสลิป)
@@ -280,26 +345,23 @@ router.post("/shipper/pay-registration", async (req, res) => {
       : null;
 
     const baseDate =
-      isRenewal && existingExp && !Number.isNaN(existingExp.getTime()) && existingExp > now
+      isRenewal &&
+      existingExp &&
+      !Number.isNaN(existingExp.getTime()) &&
+      existingExp > now
         ? existingExp
         : now;
 
     const expiresAt = new Date(baseDate.getTime());
     expiresAt.setFullYear(expiresAt.getFullYear() + 1);
 
-    const { rows: updatedRows } = await client.query(
-      `UPDATE shipper_profiles
-       SET approval_status = 'ACTIVE',
-           registration_fee_paid = TRUE,
-           subscription_started_at = COALESCE(subscription_started_at, NOW()),
-           subscription_expires_at = $1,
-           shipping_address = COALESCE(NULLIF($2, ''), shipping_address),
-           last_payment_method = $3,
-           last_payment_slip_url = COALESCE(NULLIF($4, ''), last_payment_slip_url)
-       WHERE account_id::text = $5
-       RETURNING *`,
-      [expiresAt.toISOString(), shippingAddress, paymentMethod, slipUrl, accountId]
-    );
+    const updatedShipper = await updateShipperSubscriptionAfterPayment(client, {
+      accountId,
+      expiresIso: expiresAt.toISOString(),
+      shippingAddress,
+      paymentMethod,
+      slipUrl,
+    });
 
     await client.query("COMMIT");
 
@@ -308,7 +370,7 @@ router.post("/shipper/pay-registration", async (req, res) => {
       message: isRenewal
         ? "ต่ออายุการใช้งานระบบ บ้านเรา Shipper อีก 1 ปีเรียบร้อยแล้ว"
         : "ชำระค่าบริการสำหรับรถคันแรกสำเร็จ เปิดใช้งานระบบ บ้านเรา Shipper 1 ปีเรียบร้อยแล้ว",
-      shipper: updatedRows[0],
+      shipper: updatedShipper,
       amount_paid: amount,
       wallet_balance: walletBalanceAfter,
     });
