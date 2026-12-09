@@ -15,7 +15,7 @@ const getPool = (req) => {
   return fallbackPool;
 };
 const express = require("express");
-const router = express.Router();
+
 
 function resolvePool(req) {
   if (req && typeof req.app?.get === "function") {
