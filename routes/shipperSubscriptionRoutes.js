@@ -289,4 +289,25 @@ router.post("/shipper/pay-registration", async (req, res) => {
   }
 });
 
+// 3. Admin อัปเดตรายการของแถม/ชุดอุปกรณ์ตามประเภทรถ
+router.put("/admin/shipper/benefit-packages", async (req, res) => {
+  try {
+    const pool = getPool(req);
+    const { benefit_packages_json } = req.body || {};
+    if (!benefit_packages_json || typeof benefit_packages_json !== "object") {
+      return res.status(400).json({ success: false, message: "ข้อมูลชุดอุปกรณ์ไม่ถูกต้อง" });
+    }
+    const { rows } = await pool.query(
+      `UPDATE sys_shipper_settings
+       SET benefit_packages_json = $1::jsonb, updated_at = NOW()
+       RETURNING *`,
+      [JSON.stringify(benefit_packages_json)]
+    );
+    res.json({ success: true, settings: rows[0] });
+  } catch (err) {
+    console.error("PUT /admin/shipper/benefit-packages error:", err);
+    res.status(500).json({ success: false, message: "บันทึกชุดอุปกรณ์ไม่สำเร็จ" });
+  }
+});
+
 module.exports = router;
