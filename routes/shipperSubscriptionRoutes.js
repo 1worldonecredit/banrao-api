@@ -283,7 +283,6 @@ async function recordCustomerWalletDebit(db, {
   );
 }
 
-
 async function recordSystemWalletIncome(db, {
   amount,
   txRef,
@@ -292,27 +291,10 @@ async function recordSystemWalletIncome(db, {
   description,
   referenceId,
 }) {
-  let sysWalletRes = await db.query(
-    `SELECT * FROM sys_wallets WHERE wallet_code = 'RIDER_REG' FOR UPDATE`
+  const sysWalletRes = await db.query(
+    `SELECT * FROM sys_wallets WHERE wallet_code = 'SYS_REV_RIDER_REG' FOR UPDATE`
   );
-  if (!sysWalletRes.rows.length) {
-    await db.query(
-      `INSERT INTO sys_wallets (
-        wallet_code, wallet_name, wallet_group, description,
-        balance, total_in, total_out, is_active, created_at, updated_at
-      ) VALUES (
-        'RIDER_REG',
-        'รายได้ลงทะเบียนคนขับรถส่งสินค้า',
-        'REVENUE',
-        'กระเป๋ารับรายได้ค่าสมัครและต่ออายุระบบ บ้านเรา Shipper',
-        0, 0, 0, TRUE, NOW(), NOW()
-      )`
-    );
-    sysWalletRes = await db.query(
-      `SELECT * FROM sys_wallets WHERE wallet_code = 'RIDER_REG' FOR UPDATE`
-    );
-    if (!sysWalletRes.rows.length) return;
-  }
+  if (!sysWalletRes.rows.length) return;
 
   const sw = sysWalletRes.rows[0];
   const beforeBal = Number(sw.balance || 0);
@@ -346,7 +328,7 @@ async function recordSystemWalletIncome(db, {
       created_by,
       created_at
     ) VALUES (
-      $1, 'RIDER_REG', $2, 'CREDIT', 'RIDER_REG', $3, $4, $5,
+      $1, 'SYS_REV_RIDER_REG', $2, 'CREDIT', 'RIDER_REG', $3, $4, $5,
       'SHIPPER_SUBSCRIPTION', $6, $7, $8, $9, $10::jsonb, $7, NOW()
     )`,
     [
