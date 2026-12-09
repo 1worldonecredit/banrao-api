@@ -14,58 +14,101 @@ const getPool = (req) => {
   }
   return fallbackPool;
 };
+const express = require("express");
+const router = express.Router();
 
+function resolvePool(req) {
+  if (req && typeof req.app?.get === "function") {
+    const appPool = req.app.get("pool") || req.app.get("pgPool");
+    if (appPool) return appPool;
+  }
+  if (req && (req.pool || req.pgPool)) {
+    return req.pool || req.pgPool;
+  }
+  if (global && (global.pool || global.pgPool)) {
+    return global.pool || global.pgPool;
+  }
+  throw new Error("ไม่พบการเชื่อมต่อฐานข้อมูล PostgreSQL (pool)");
+}
+
+async function safeSelectOne(db, query, params = []) {
+  try {
+    const res = await db.query(query, params);
+    return res.rows?.[0] || null;
+  } catch {
+    return null;
+  }
+}
+
+async function safeExists(db, queriesWithParams = []) {
+  for (const [sql, params] of queriesWithParams) {
+    try {
+      const res = await db.query(sql, params);
+      if (res && res.rowCount > 0) return true;
+    } catch {
+      // ลอง query ถัดไป
+    }
+  }
+  return false;
+}
+
+// =====================================================================
+// 1. ดึงข้อมูลโปรไฟล์ + สถานะชำระเงิน + อายุ 1 ปี + บทบาทธุรกิจ
+// =====================================================================
 router.get("/shipper/my-profile", async (req, res) => {
   try {
-    const pool = getPool(req);
-    const { account_id } = req.query;
-    if (!account_id) {
-      return res.status(400).json({ success: false, message: "กรุณาระบุ account_id" });
+    const pool = resolvePool(req);
+    const accountId = String(req.query?.account_id || "").trim();
+
+    if (!accountId) {
+      return res.status(400).json({
+        success: false,
+        message: "กรุณาระบุ account_id",
+      });
     }
 
-    const [profileRes, settingsRes] = await Promise.all([
-      pool.query("SELECT * FROM shipper_profiles WHERE account_id = $1 LIMIT 1", [String(account_id)]),
-      pool.query("SELECT * FROM sys_shipper_settings ORDER BY id ASC LIMIT 1"),
+    const [shipper, rawSettings] = await Promise.all([
+      safeSelectOne(
+        pool,
+        "SELECT * FROM shipper_profiles WHERE account_id::text = $1 LIMIT 1",
+        [accountId]
+      ),
+      safeSelectOne(pool, "SELECT * FROM sys_shipper_settings LIMIT 1"),
     ]);
 
-    const shipper = profileRes.rows[0] || null;
-    const settings = settingsRes.rows[0] || {
+    const settings = rawSettings || {
       registration_fee: 3500,
       annual_renewal_fee: 500,
       expiry_alert_days: 30,
       benefit_packages_json: {},
     };
 
-    let hasShop = false;
-    let hasHotel = false;
-
-    try {
-      const shopCheck = await pool.query(
-        "SELECT 1 FROM shops WHERE owner_account_id::text = $1 AND status = 'ACTIVE' LIMIT 1",
-        [String(account_id)]
-      );
-      hasShop = shopCheck.rowCount > 0;
-    } catch {
-      try {
-        const shopCheckAlt = await pool.query(
+    const [hasShop, hasHotel] = await Promise.all([
+      safeExists(pool, [
+        [
+          "SELECT 1 FROM shops WHERE owner_account_id::text = $1 AND status = 'ACTIVE' LIMIT 1",
+          [accountId],
+        ],
+        [
+          "SELECT 1 FROM shops WHERE owner_account_id::text = $1 LIMIT 1",
+          [accountId],
+        ],
+        [
           "SELECT 1 FROM shops WHERE account_id::text = $1 LIMIT 1",
-          [String(account_id)]
-        );
-        hasShop = shopCheckAlt.rowCount > 0;
-      } catch {
-        // ignore
-      }
-    }
-
-    try {
-      const hotelCheck = await pool.query(
-        "SELECT 1 FROM accommodations WHERE owner_account_id::text = $1 AND status = 'ACTIVE' LIMIT 1",
-        [String(account_id)]
-      );
-      hasHotel = hotelCheck.rowCount > 0;
-    } catch {
-      // ignore
-    }
+          [accountId],
+        ],
+      ]),
+      safeExists(pool, [
+        [
+          "SELECT 1 FROM accommodations WHERE owner_account_id::text = $1 AND status = 'ACTIVE' LIMIT 1",
+          [accountId],
+        ],
+        [
+          "SELECT 1 FROM accommodations WHERE owner_account_id::text = $1 LIMIT 1",
+          [accountId],
+        ],
+      ]),
+    ]);
 
     const businessRoles = [];
     if (hasShop) businessRoles.push("SHOP_OWNER");
@@ -78,7 +121,8 @@ router.get("/shipper/my-profile", async (req, res) => {
       must_pay_before_use: Boolean(
         shipper &&
           (shipper.approval_status === "APPROVED_WAITING_PAYMENT" ||
-            (!shipper.registration_fee_paid && shipper.approval_status !== "PENDING_REVIEW"))
+            (!shipper.registration_fee_paid &&
+              shipper.approval_status !== "PENDING_REVIEW"))
       ),
       started_at: shipper?.subscription_started_at || null,
       expires_at: shipper?.subscription_expires_at || null,
@@ -90,22 +134,26 @@ router.get("/shipper/my-profile", async (req, res) => {
     if (shipper) {
       if (shipper.approval_status === "ACTIVE" && shipper.registration_fee_paid) {
         const cat = shipper.service_category || "FOOD_DELIVERY";
-        businessRoles.push(cat);
+        if (!businessRoles.includes(cat)) {
+          businessRoles.push(cat);
+        }
       }
 
       if (shipper.subscription_expires_at) {
         const exp = new Date(shipper.subscription_expires_at);
-        const diffMs = exp.getTime() - Date.now();
-        const daysLeft = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
-        subscription.days_remaining = daysLeft;
-        subscription.is_expired = daysLeft <= 0;
-        const alertDays = Number(settings?.expiry_alert_days || 30);
-        subscription.is_expiring_soon = daysLeft > 0 && daysLeft <= alertDays;
+        if (!Number.isNaN(exp.getTime())) {
+          const diffMs = exp.getTime() - Date.now();
+          const daysLeft = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
+          const alertDays = Number(settings?.expiry_alert_days || 30);
+          subscription.days_remaining = daysLeft;
+          subscription.is_expired = daysLeft <= 0;
+          subscription.is_expiring_soon = daysLeft > 0 && daysLeft <= alertDays;
+        }
       }
     }
 
     const categoryKey = shipper?.service_category || "FOOD_DELIVERY";
-    const pkgJson = settings.benefit_packages_json;
+    const pkgJson = settings?.benefit_packages_json;
     const benefitPackage =
       pkgJson && typeof pkgJson === "object" && pkgJson[categoryKey]
         ? pkgJson[categoryKey]
@@ -117,7 +165,7 @@ router.get("/shipper/my-profile", async (req, res) => {
             ],
           };
 
-    res.json({
+    return res.json({
       success: true,
       shipper,
       settings,
@@ -127,9 +175,191 @@ router.get("/shipper/my-profile", async (req, res) => {
     });
   } catch (err) {
     console.error("GET /shipper/my-profile error:", err);
-    res.status(500).json({ success: false, message: err.message || "โหลดข้อมูลสมาชิกไม่สำเร็จ" });
+    return res.status(500).json({
+      success: false,
+      message: err.message || "โหลดข้อมูลสมาชิกไม่สำเร็จ",
+    });
   }
 });
+
+// =====================================================================
+// 2. ชำระค่าสมัครคันแรก / ต่ออายุ 1 ปี (รองรับ WALLET และโอนเงินแนบสลิป)
+// =====================================================================
+router.post("/shipper/pay-registration", async (req, res) => {
+  const pool = resolvePool(req);
+  const client = await pool.connect();
+
+  try {
+    const body = req.body || {};
+    const accountId = String(body.account_id || "").trim();
+    const paymentMethod = String(
+      body.payment_method || body.payment_channel || "WALLET"
+    )
+      .trim()
+      .toUpperCase();
+    const shippingAddress = String(
+      body.shipping_address || body.equipment_shipping_address || ""
+    ).trim();
+    const slipUrl = String(
+      body.slip_url || body.payment_slip_url || ""
+    ).trim();
+    const isRenewal = Boolean(body.is_renewal);
+
+    if (!accountId) {
+      await client.query("ROLLBACK").catch(() => {});
+      return res.status(400).json({
+        success: false,
+        message: "กรุณาระบุ account_id",
+      });
+    }
+
+    await client.query("BEGIN");
+
+    const { rows: shipperRows } = await client.query(
+      "SELECT * FROM shipper_profiles WHERE account_id::text = $1 FOR UPDATE",
+      [accountId]
+    );
+
+    if (!shipperRows.length) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({
+        success: false,
+        message: "ไม่พบข้อมูลผู้สมัคร Shipper",
+      });
+    }
+
+    const currentShipper = shipperRows[0];
+
+    const settingsRes = await client.query(
+      "SELECT * FROM sys_shipper_settings LIMIT 1"
+    );
+    const settings = settingsRes.rows?.[0] || {};
+
+    const amount = isRenewal
+      ? Number(settings.annual_renewal_fee || 500)
+      : Number(settings.registration_fee || 3500);
+
+    let walletBalanceAfter = null;
+
+    if (paymentMethod === "WALLET") {
+      // TODO [ADJUST_COLUMN]: ปรับชื่อตาราง/คอลัมน์กระเป๋าเงินให้ตรงกับฐานข้อมูลจริงของระบบบ้านเรา
+      const walletRes = await client.query(
+        "SELECT * FROM wallets WHERE account_id::text = $1 FOR UPDATE",
+        [accountId]
+      );
+
+      if (!walletRes.rows.length) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({
+          success: false,
+          message: "ไม่พบกระเป๋าเงินในระบบ",
+        });
+      }
+
+      const walletRow = walletRes.rows[0];
+      const currentBal = Number(walletRow.balance || 0);
+
+      if (currentBal < amount) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({
+          success: false,
+          message: `ยอดเงินในกระเป๋าไม่เพียงพอ (คงเหลือ ฿${currentBal.toLocaleString()} / ต้องชำระ ฿${amount.toLocaleString()})`,
+        });
+      }
+
+      walletBalanceAfter = currentBal - amount;
+      await client.query(
+        "UPDATE wallets SET balance = $1 WHERE account_id::text = $2",
+        [walletBalanceAfter, accountId]
+      );
+    }
+
+    const now = new Date();
+    const existingExp = currentShipper.subscription_expires_at
+      ? new Date(currentShipper.subscription_expires_at)
+      : null;
+
+    const baseDate =
+      isRenewal && existingExp && !Number.isNaN(existingExp.getTime()) && existingExp > now
+        ? existingExp
+        : now;
+
+    const expiresAt = new Date(baseDate.getTime());
+    expiresAt.setFullYear(expiresAt.getFullYear() + 1);
+
+    const { rows: updatedRows } = await client.query(
+      `UPDATE shipper_profiles
+       SET approval_status = 'ACTIVE',
+           registration_fee_paid = TRUE,
+           subscription_started_at = COALESCE(subscription_started_at, NOW()),
+           subscription_expires_at = $1,
+           shipping_address = COALESCE(NULLIF($2, ''), shipping_address),
+           last_payment_method = $3,
+           last_payment_slip_url = COALESCE(NULLIF($4, ''), last_payment_slip_url)
+       WHERE account_id::text = $5
+       RETURNING *`,
+      [expiresAt.toISOString(), shippingAddress, paymentMethod, slipUrl, accountId]
+    );
+
+    await client.query("COMMIT");
+
+    return res.json({
+      success: true,
+      message: isRenewal
+        ? "ต่ออายุการใช้งานระบบ บ้านเรา Shipper อีก 1 ปีเรียบร้อยแล้ว"
+        : "ชำระค่าบริการสำหรับรถคันแรกสำเร็จ เปิดใช้งานระบบ บ้านเรา Shipper 1 ปีเรียบร้อยแล้ว",
+      shipper: updatedRows[0],
+      amount_paid: amount,
+      wallet_balance: walletBalanceAfter,
+    });
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("POST /shipper/pay-registration error:", err);
+    return res.status(500).json({
+      success: false,
+      message: err.message || "ดำเนินการชำระเงินไม่สำเร็จ",
+    });
+  } finally {
+    client.release();
+  }
+});
+
+// =====================================================================
+// 3. Admin อัปเดตรายการของแถม / ชุดอุปกรณ์ตามประเภทรถ
+// =====================================================================
+router.put("/admin/shipper/benefit-packages", async (req, res) => {
+  try {
+    const pool = resolvePool(req);
+    const { benefit_packages_json } = req.body || {};
+
+    if (!benefit_packages_json || typeof benefit_packages_json !== "object") {
+      return res.status(400).json({
+        success: false,
+        message: "ข้อมูลชุดอุปกรณ์ไม่ถูกต้อง",
+      });
+    }
+
+    const { rows } = await pool.query(
+      `UPDATE sys_shipper_settings
+       SET benefit_packages_json = $1::jsonb
+       RETURNING *`,
+      [JSON.stringify(benefit_packages_json)]
+    );
+
+    return res.json({
+      success: true,
+      settings: rows?.[0] || { benefit_packages_json },
+    });
+  } catch (err) {
+    console.error("PUT /admin/shipper/benefit-packages error:", err);
+    return res.status(500).json({
+      success: false,
+      message: err.message || "บันทึกชุดอุปกรณ์ไม่สำเร็จ",
+    });
+  }
+});
+
+module.exports = router;
 
 // 2. ชำระค่าสมัคร / ต่ออายุสำหรับรถคันที่ลงทะเบียน 1 คันแรก (Wallet หรือ โอนเงิน)
 router.post("/shipper/pay-registration", async (req, res) => {
