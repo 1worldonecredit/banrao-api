@@ -1690,4 +1690,127 @@ router.get("/shipper/master-options", async (req, res) => {
   }
 });
 
+
+// ============================================================================
+// 11. Admin War Room: ภาพรวมรายวัน, แยกประเภทรถ, สถานะรับงาน, กรองจังหวัด/อำเภอ และแผนที่มอนิเตอร์
+// ============================================================================
+router.get("/admin/shipper/monitor-overview", async (req, res) => {
+  try {
+    const pool = getPool(req);
+    const { date_ymd, province, amphoe, vehicle_type, online_status, approval_status } = req.query;
+
+    // 1. สถิติภาพรวมทั้งหมด + สมัครรายวัน (ตามวันที่เลือก หรือวันนี้เวลาไทย)
+    const targetYmd = date_ymd || getThaiTodayYMD();
+    const [summaryRes, dailyRes, typeRes, locRes] = await Promise.all([
+      pool.query(`
+        SELECT
+          COUNT(*)::int AS total_shippers,
+          COUNT(*) FILTER (WHERE approval_status = 'ACTIVE')::int AS active_shippers,
+          COUNT(*) FILTER (WHERE approval_status = 'PENDING_REVIEW')::int AS pending_review,
+          COUNT(*) FILTER (WHERE approval_status = 'APPROVED_WAITING_PAYMENT')::int AS waiting_payment,
+          COUNT(*) FILTER (WHERE approval_status = 'NEEDS_REVISION')::int AS needs_revision,
+          COUNT(*) FILTER (WHERE approval_status IN ('SUSPENDED','BANNED'))::int AS suspended_banned,
+          COUNT(*) FILTER (WHERE approval_status = 'ACTIVE' AND COALESCE(is_online, FALSE) = TRUE)::int AS online_now,
+          COUNT(*) FILTER (WHERE approval_status = 'ACTIVE' AND COALESCE(is_online, FALSE) = FALSE)::int AS offline_now,
+          COUNT(*) FILTER (WHERE (created_at AT TIME ZONE 'Asia/Bangkok')::date = $1::date)::int AS registered_on_date
+        FROM shipper_profiles
+      `, [targetYmd]),
+
+      // แนวโน้มสมัครรายวัน 14 วันล่าสุด
+      pool.query(`
+        SELECT
+          TO_CHAR((created_at AT TIME ZONE 'Asia/Bangkok')::date, 'YYYY-MM-DD') AS reg_date,
+          COUNT(*)::int AS total_count,
+          COUNT(*) FILTER (WHERE approval_status = 'ACTIVE')::int AS approved_count
+        FROM shipper_profiles
+        WHERE (created_at AT TIME ZONE 'Asia/Bangkok')::date >= ((NOW() AT TIME ZONE 'Asia/Bangkok')::date - INTERVAL '13 days')
+        GROUP BY 1
+        ORDER BY 1 DESC
+      `),
+
+      // แยกตามประเภทรถ (พร้อมจำนวนเปิด/ปิดรับงาน)
+      pool.query(`
+        SELECT
+          vehicle_type,
+          COUNT(*)::int AS total_count,
+          COUNT(*) FILTER (WHERE approval_status = 'ACTIVE')::int AS active_count,
+          COUNT(*) FILTER (WHERE approval_status = 'ACTIVE' AND COALESCE(is_online, FALSE) = TRUE)::int AS online_count,
+          COUNT(*) FILTER (WHERE approval_status = 'ACTIVE' AND COALESCE(is_online, FALSE) = FALSE)::int AS offline_count
+        FROM shipper_profiles
+        GROUP BY vehicle_type
+        ORDER BY total_count DESC
+      `),
+
+      // รายชื่อจังหวัดและอำเภอที่มีรถในระบบ (สำหรับ Dropdown กรองพื้นที่)
+      pool.query(`
+        SELECT DISTINCT
+          COALESCE(NULLIF(TRIM(license_plate_province), ''), 'ไม่ระบุจังหวัด') AS province,
+          COALESCE(NULLIF(TRIM(amphoe_name), ''), '') AS amphoe
+        FROM shipper_profiles
+        ORDER BY province ASC, amphoe ASC
+      `),
+    ]);
+
+    // 2. ดึงรายการ Shipper + พิกัดล่าสุดสำหรับแสดงในตารางและแผนที่ Admin Monitor
+    const conds = [];
+    const params = [];
+
+    if (date_ymd) {
+      params.push(date_ymd);
+      conds.push(`(sp.created_at AT TIME ZONE 'Asia/Bangkok')::date = $${params.length}::date`);
+    }
+    if (province) {
+      params.push(province);
+      conds.push(`TRIM(COALESCE(sp.license_plate_province, '')) = $${params.length}`);
+    }
+    if (amphoe) {
+      params.push(amphoe);
+      conds.push(`TRIM(COALESCE(sp.amphoe_name, '')) = $${params.length}`);
+    }
+    if (vehicle_type) {
+      params.push(vehicle_type);
+      conds.push(`sp.vehicle_type = $${params.length}`);
+    }
+    if (approval_status) {
+      params.push(approval_status);
+      conds.push(`sp.approval_status = $${params.length}`);
+    }
+    if (online_status === "ONLINE") {
+      conds.push(`sp.approval_status = 'ACTIVE' AND COALESCE(sp.is_online, FALSE) = TRUE`);
+    } else if (online_status === "OFFLINE") {
+      conds.push(`sp.approval_status = 'ACTIVE' AND COALESCE(sp.is_online, FALSE) = FALSE`);
+    }
+
+    const whereSql = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
+
+    const listRes = await pool.query(`
+      SELECT
+        sp.shipper_id, sp.shipper_code, sp.account_id, sp.full_name, sp.phone, sp.avatar_url,
+        sp.vehicle_type, sp.service_category, sp.vehicle_brand, sp.vehicle_model,
+        sp.license_plate, sp.license_plate_province, sp.amphoe_name,
+        sp.approval_status, COALESCE(sp.is_online, FALSE) AS is_online,
+        sp.rating_avg, sp.completed_jobs_count,
+        COALESCE(sp.live_lat, sp.base_lat) AS current_lat,
+        COALESCE(sp.live_lng, sp.base_lng) AS current_lng,
+        sp.base_address, sp.last_online_at, sp.created_at
+      FROM shipper_profiles sp
+      ${whereSql}
+      ORDER BY COALESCE(sp.is_online, FALSE) DESC, sp.created_at DESC
+      LIMIT 300
+    `, params);
+
+    res.json({
+      success: true,
+      target_date: targetYmd,
+      summary: summaryRes.rows[0],
+      daily_stats: dailyRes.rows,
+      by_vehicle_type: typeRes.rows,
+      locations: locRes.rows,
+      shippers: listRes.rows,
+    });
+  } catch (err) {
+    console.error("GET /admin/shipper/monitor-overview error:", err);
+    res.status(500).json({ success: false, message: "โหลดข้อมูลมอนิเตอร์ไม่สำเร็จ" });
+  }
+});
 module.exports = router;
