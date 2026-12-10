@@ -18283,6 +18283,11 @@ app.use("/api", shipperRoutes);
 app.set("pool", pgPool);
 app.set("pgPool", pgPool);
 
+const deliveryWorkflowRoutes = require('./routes/deliveryWorkflowRoutes');
+app.use('/api', deliveryWorkflowRoutes);
+deliveryWorkflowRoutes.startDeliveryAutomationWorker(pgPool);
+
+
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
 });
