@@ -16651,6 +16651,7 @@ app.get('/api/merchant/shops/:shop_id/orders', async (req, res) => {
         return res.status(500).json({ success: false, message: err.message });
     }
 });
+
 // 2. ร้านค้ากด "รับออเดอร์" → ส่งเข้าครัว/คลัง + เริ่มนับถอยหลังเวลาทำ/แพ็ค
 app.post('/api/merchant/orders/:order_id/accept', async (req, res) => {
     const { order_id } = req.params;
