@@ -1,0 +1,891 @@
+const express = require("express");
+const router = express.Router();
+
+function getPool(req) {
+  return req.pgPool || req.app?.locals?.pgPool || req.app?.get?.("pgPool");
+}
+
+function calcDistanceMeters(lat1, lng1, lat2, lng2) {
+  if (!lat1 || !lng1 || !lat2 || !lng2) return 0;
+  const R = 6371000;
+  const toRad = (d) => (Number(d) * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+// ฟังก์ชันกลางสำหรับปิดงาน: โอนเงินคนขับทันที + ตั้งรอบจ่ายเงินร้านค้าตามกฎหลังบ้าน + บันทึกพฤติกรรม
+async function finalizeJobAndPayout(client, { jobId, confirmType, rating = null, reviewNote = null }) {
+  const jRes = await client.query(
+    `SELECT * FROM shipper_job_board WHERE job_id::text = $1::text FOR UPDATE`,
+    [String(jobId)]
+  );
+  if (jRes.rowCount === 0) throw new Error("ไม่พบข้อมูลงานจัดส่ง");
+  const job = jRes.rows[0];
+  if (job.status === "COMPLETED") return job;
+
+  const ordRes = await client.query(
+    `SELECT o.*, s.owner_account_id, s.shop_name
+     FROM shop_orders o
+     JOIN shops s ON o.shop_id = s.shop_id
+     WHERE o.order_id::text = $1::text FOR UPDATE`,
+    [String(job.ref_order_id)]
+  );
+  const order = ordRes.rows[0];
+
+  // 1) โอนเงินค่าส่ง + คืนเงินประกันสินค้าเข้า Banrao Wallet ของคนขับทันที
+  const collateral = job.collateral_status === "LOCKED" ? Number(job.item_collateral_amount || 0) : 0;
+  const earning = Number(job.shipper_net_earning || 0);
+  const totalRiderCredit = Number((collateral + earning).toFixed(2));
+
+  if (totalRiderCredit > 0 && job.assigned_account_id) {
+    const wRes = await client.query(
+      `SELECT wallet_id, balance, COALESCE(locked_balance, 0) AS locked_balance
+       FROM wallets
+       WHERE account_id::text = $1::text AND (status IS NULL OR status = 'ACTIVE')
+       ORDER BY CASE WHEN owner_type IN ('PERSONAL','USER','CITIZEN') THEN 0 ELSE 1 END, created_at ASC
+       LIMIT 1 FOR UPDATE`,
+      [String(job.assigned_account_id)]
+    );
+    if (wRes.rowCount > 0) {
+      const w = wRes.rows[0];
+      const balBefore = Number(w.balance || 0);
+      const balAfter = Number((balBefore + totalRiderCredit).toFixed(2));
+      const newLocked = Math.max(0, Number((Number(w.locked_balance || 0) - collateral).toFixed(2)));
+      const txRef = `JOB-PAID-${job.job_no}`;
+
+      await client.query(
+        `UPDATE wallets SET balance = $1, locked_balance = $2, updated_at = NOW() WHERE wallet_id::text = $3::text`,
+        [balAfter, newLocked, String(w.wallet_id)]
+      );
+      await client.query(
+        `INSERT INTO wallet_transactions (
+            wallet_id, account_id, tx_ref, tx_type, direction,
+            amount, balance_before, balance_after,
+            reference_type, reference_id, counterparty_name, description, status, created_by
+         ) VALUES ($1,$2,$3,'SHIPPER_INSTANT_PAYOUT','IN',$4,$5,$6,'SHIPPER_JOB',$7,'ระบบบ้านเรา Shipper',$8,'COMPLETED',$2)`,
+        [
+          String(w.wallet_id),
+          String(job.assigned_account_id),
+          txRef,
+          totalRiderCredit,
+          balBefore,
+          balAfter,
+          String(job.job_id),
+          `รับเงินค่าส่ง ฿${earning} + คืนเงินประกัน ฿${collateral} งาน #${job.job_no}`,
+        ]
+      );
+    }
+  }
+
+  // 2) ตั้งรายการจ่ายเงินค่าสินค้าให้ร้านค้าตามกฎหลังบ้าน (0 วัน = จ่ายเลย / 1-N วัน = โอนอัตโนมัติ)
+  if (order) {
+    const feeRes = await client.query(`SELECT * FROM sys_shop_fee_settings ORDER BY setting_id ASC LIMIT 1`);
+    const feeCfg = feeRes.rows[0] || {};
+    const delayDays = Math.max(0, Number(feeCfg.merchant_payout_delay_days || 0));
+    const payoutHour = Math.min(23, Math.max(0, Number(feeCfg.merchant_payout_hour ?? 10)));
+
+    const merchantNet = Number(order.merchant_net_amount || 0);
+    await client.query(
+      `INSERT INTO merchant_settlement_queue (
+          order_id, shop_id, merchant_account_id,
+          gross_amount, gp_amount, system_fee_amount, affiliate_fee_amount,
+          net_payout_amount, payout_delay_days, scheduled_release_at, status
+       ) VALUES (
+          $1::uuid, $2::uuid, $3::uuid,
+          $4, $5, $6, $7,
+          $8, $9,
+          CASE WHEN $9 = 0 THEN NOW()
+               ELSE (DATE_TRUNC('day', NOW() + ($9 || ' days')::interval) + ($10 || ' hours')::interval)
+          END,
+          'PENDING_RELEASE'
+       ) ON CONFLICT (order_id) DO NOTHING`,
+      [
+        String(order.order_id),
+        String(order.shop_id),
+        String(order.owner_account_id),
+        Number(order.subtotal_amount || 0),
+        Number(order.gp_amount || 0),
+        Number(order.system_fee_amount || 0),
+        Number(order.affiliate_fee_amount || 0),
+        merchantNet,
+        delayDays,
+        String(payoutHour),
+      ]
+    );
+
+    // ปลดล็อกเงินพักฝั่งผู้ซื้อ
+    await client.query(
+      `UPDATE wallets
+       SET locked_balance = GREATEST(0, COALESCE(locked_balance, 0) - $1), updated_at = NOW()
+       WHERE account_id::text = $2::text`,
+      [Number(order.total_amount || 0), String(order.buyer_account_id)]
+    );
+
+    await client.query(
+      `UPDATE shop_orders
+       SET status = 'COMPLETED', escrow_status = 'RELEASED', updated_at = NOW()
+       WHERE order_id::text = $1::text`,
+      [String(order.order_id)]
+    );
+
+    // 3) บันทึกสถิติพฤติกรรมลูกค้า
+    const isLeaveAtDrop = job.buyer_delivery_mode === "LEAVE_AT_DROP" ? 1 : 0;
+    const isAutoAccept = confirmType === "AUTO_TIMEOUT_5M" ? 1 : 0;
+    await client.query(
+      `INSERT INTO delivery_behavior_metrics (
+          account_id, buyer_total_orders, buyer_leave_at_drop_count, buyer_auto_accept_count, updated_at
+       ) VALUES ($1::uuid, 1, $2, $3, NOW())
+       ON CONFLICT (account_id) DO UPDATE SET
+          buyer_total_orders = delivery_behavior_metrics.buyer_total_orders + 1,
+          buyer_leave_at_drop_count = delivery_behavior_metrics.buyer_leave_at_drop_count + $2,
+          buyer_auto_accept_count = delivery_behavior_metrics.buyer_auto_accept_count + $3,
+          updated_at = NOW()`,
+      [String(order.buyer_account_id), isLeaveAtDrop, isAutoAccept]
+    );
+  }
+
+  // 4) บันทึกสถิติความตรงเวลาและคะแนนดาวของคนขับ
+  const diffMin = Number(job.delivery_time_diff_minutes || 0);
+  const isOnTime = diffMin >= 0 ? 1 : 0;
+  const isLate = diffMin < 0 ? 1 : 0;
+  const validRating = rating && Number(rating) >= 1 && Number(rating) <= 5 ? Number(rating) : 5;
+
+  if (job.assigned_account_id) {
+    await client.query(
+      `INSERT INTO delivery_behavior_metrics (
+          account_id, shipper_total_deliveries, shipper_on_time_count, shipper_late_count,
+          shipper_rating_sum, shipper_rating_count, updated_at
+       ) VALUES ($1::uuid, 1, $2, $3, $4, 1, NOW())
+       ON CONFLICT (account_id) DO UPDATE SET
+          shipper_total_deliveries = delivery_behavior_metrics.shipper_total_deliveries + 1,
+          shipper_on_time_count = delivery_behavior_metrics.shipper_on_time_count + $2,
+          shipper_late_count = delivery_behavior_metrics.shipper_late_count + $3,
+          shipper_rating_sum = delivery_behavior_metrics.shipper_rating_sum + $4,
+          shipper_rating_count = delivery_behavior_metrics.shipper_rating_count + 1,
+          updated_at = NOW()`,
+      [String(job.assigned_account_id), isOnTime, isLate, validRating]
+    );
+  }
+
+  const upd = await client.query(
+    `UPDATE shipper_job_board
+     SET status = 'COMPLETED',
+         collateral_status = 'RELEASED',
+         buyer_confirmed_at = NOW(),
+         buyer_confirm_type = $2,
+         buyer_rating = $3,
+         buyer_review_note = $4,
+         completed_at = NOW(),
+         updated_at = NOW()
+     WHERE job_id::text = $1::text
+     RETURNING *`,
+    [String(job.job_id), confirmType, validRating, reviewNote || null]
+  );
+
+  await client.query(
+    `UPDATE shipper_profiles SET completed_jobs_count = COALESCE(completed_jobs_count, 0) + 1, updated_at = NOW()
+     WHERE shipper_id::text = $1::text`,
+    [String(job.assigned_shipper_id)]
+  );
+
+  return upd.rows[0];
+}
+
+// 1. ไรเดอร์กด "ถึงร้านแล้ว" -> เปิด QR Code ให้ร้านสแกน
+router.post("/delivery/shipper/arrived-shop", async (req, res) => {
+  const { job_id, account_id } = req.body || {};
+  const pool = getPool(req);
+  try {
+    const upd = await pool.query(
+      `UPDATE shipper_job_board
+       SET arrived_shop_at = COALESCE(arrived_shop_at, NOW()),
+           updated_at = NOW()
+       WHERE job_id::text = $1::text AND assigned_account_id::text = $2::text
+       RETURNING *`,
+      [String(job_id), String(account_id)]
+    );
+    if (upd.rowCount === 0) return res.status(404).json({ success: false, message: "ไม่พบงานของคุณ" });
+    const job = upd.rows[0];
+    const qrPayload = JSON.stringify({
+      type: "BANRAO_PICKUP_QR",
+      job_id: job.job_id,
+      job_no: job.job_no,
+      verify_code: job.pickup_verify_code,
+      shipper_account_id: job.assigned_account_id,
+    });
+    res.json({ success: true, job, qr_payload: qrPayload, verify_code: job.pickup_verify_code });
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
+
+// 2. ร้านค้าสแกน QR ของไรเดอร์ -> ดึงข้อมูล Order + รูปหน้าคนขับ + รายการสินค้าให้ร้านติ๊ก Checkbox
+router.post("/delivery/merchant/scan", async (req, res) => {
+  const { qr_data, verify_code, shop_id } = req.body || {};
+  const pool = getPool(req);
+  try {
+    let parsedJobId = null;
+    let parsedCode = verify_code || null;
+
+    if (qr_data) {
+      try {
+        const obj = typeof qr_data === "string" ? JSON.parse(qr_data) : qr_data;
+        parsedJobId = obj.job_id || null;
+        parsedCode = obj.verify_code || parsedCode;
+      } catch {
+        parsedCode = String(qr_data).trim();
+      }
+    }
+
+    const jRes = await pool.query(
+      `SELECT j.*,
+              sp.full_name AS shipper_name,
+              sp.phone AS shipper_phone,
+              sp.vehicle_plate,
+              sp.vehicle_type,
+              COALESCE(
+                to_jsonb(sp)->>'face_photo_url',
+                to_jsonb(sp)->>'selfie_url',
+                to_jsonb(sp)->>'profile_photo_url',
+                to_jsonb(up)->>'avatar_url',
+                ''
+              ) AS driver_face_photo,
+              m.shipper_total_deliveries,
+              m.shipper_on_time_count,
+              m.shipper_late_count,
+              m.shipper_rating_sum,
+              m.shipper_rating_count
+       FROM shipper_job_board j
+       LEFT JOIN shipper_profiles sp ON j.assigned_shipper_id = sp.shipper_id
+       LEFT JOIN user_accounts ua ON j.assigned_account_id = ua.account_id
+       LEFT JOIN user_profiles up ON ua.profile_id = up.profile_id
+       LEFT JOIN delivery_behavior_metrics m ON j.assigned_account_id = m.account_id
+       WHERE ($1::text IS NOT NULL AND j.job_id::text = $1::text)
+          OR ($2::text IS NOT NULL AND j.pickup_verify_code = $2::text)
+       LIMIT 1`,
+      [parsedJobId ? String(parsedJobId) : null, parsedCode ? String(parsedCode) : null]
+    );
+
+    if (jRes.rowCount === 0) throw new Error("ไม่พบข้อมูลไรเดอร์จาก QR Code นี้");
+    const job = jRes.rows[0];
+
+    const ordRes = await pool.query(
+      `SELECT o.*,
+              bm.buyer_total_orders,
+              bm.buyer_leave_at_drop_count,
+              bm.buyer_auto_accept_count,
+              bm.buyer_late_reject_count
+       FROM shop_orders o
+       LEFT JOIN delivery_behavior_metrics bm ON o.buyer_account_id = bm.account_id
+       WHERE o.order_id::text = $1::text
+       LIMIT 1`,
+      [String(job.ref_order_id)]
+    );
+    if (ordRes.rowCount === 0) throw new Error("ไม่พบคำสั่งซื้อที่เชื่อมกับงานนี้");
+    const order = ordRes.rows[0];
+
+    if (shop_id && String(order.shop_id) !== String(shop_id)) {
+      throw new Error("QR Code นี้เป็นของออเดอร์ร้านอื่น กรุณาตรวจสอบอีกครั้ง");
+    }
+
+    const itemsRes = await pool.query(
+      `SELECT order_item_id, item_id, item_name, unit_price, quantity, total_price
+       FROM shop_order_items WHERE order_id::text = $1::text`,
+      [String(order.order_id)]
+    );
+
+    await pool.query(
+      `UPDATE shipper_job_board SET merchant_scanned_at = NOW(), updated_at = NOW() WHERE job_id::text = $1::text`,
+      [String(job.job_id)]
+    );
+
+    res.json({
+      success: true,
+      job,
+      order,
+      items: itemsRes.rows,
+    });
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
+
+// 3. ร้านค้ายืนยันหน้าคนขับ + ติ๊ก Checkbox รายการสินค้าครบ + ถ่ายรูปส่งออเดอร์ให้ไรเดอร์
+router.post("/delivery/merchant/handover", async (req, res) => {
+  const { job_id, merchant_account_id, driver_verified, checked_items = [], handover_photo_url } = req.body || {};
+  const pool = getPool(req);
+  const client = await pool.connect();
+  try {
+    if (!handover_photo_url) throw new Error("กรุณาถ่ายรูปหลักฐานการส่งมอบสินค้าให้ไรเดอร์");
+    await client.query("BEGIN");
+
+    const upd = await client.query(
+      `UPDATE shipper_job_board
+       SET status = 'MERCHANT_HANDED_OVER',
+           merchant_verified_driver = $2,
+           merchant_checked_items = $3::jsonb,
+           merchant_handover_photo = $4,
+           merchant_handover_at = NOW(),
+           updated_at = NOW()
+       WHERE job_id::text = $1::text
+       RETURNING *`,
+      [String(job_id), Boolean(driver_verified), JSON.stringify(checked_items), String(handover_photo_url)]
+    );
+    if (upd.rowCount === 0) throw new Error("ไม่พบงานจัดส่ง");
+    const job = upd.rows[0];
+
+    await client.query(
+      `UPDATE shop_orders SET status = 'READY_FOR_PICKUP', updated_at = NOW() WHERE order_id::text = $1::text`,
+      [String(job.ref_order_id)]
+    );
+    await client.query(
+      `INSERT INTO shop_order_status_logs (order_id, from_status, to_status, actor_account_id, actor_role, note)
+       VALUES ($1::uuid, 'PREPARING', 'READY_FOR_PICKUP', $2::uuid, 'MERCHANT', 'ร้านค้าตรวจสอบคนขับและถ่ายรูปส่งมอบสินค้าให้ไรเดอร์แล้ว')`,
+      [String(job.ref_order_id), String(merchant_account_id)]
+    );
+
+    await client.query("COMMIT");
+    res.json({ success: true, message: "บันทึกการส่งมอบสินค้าให้ไรเดอร์สำเร็จ", job });
+  } catch (err) {
+    await client.query("ROLLBACK");
+    res.status(400).json({ success: false, message: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+// 4. ไรเดอร์กดรับออเดอร์ -> เซลฟี่ตัวเองพร้อมสินค้า + เริ่มนับถอยหลัง (เวลาแผนที่ + 5 นาที) + แจ้งลูกค้า
+router.post("/delivery/shipper/pickup-selfie", async (req, res) => {
+  const { job_id, account_id, selfie_photo_url, map_estimated_minutes } = req.body || {};
+  const pool = getPool(req);
+  const client = await pool.connect();
+  try {
+    if (!selfie_photo_url) throw new Error("กรุณาถ่ายรูปเซลฟี่คู่กับสินค้าก่อนออกเดินทาง");
+    await client.query("BEGIN");
+
+    const jRes = await client.query(
+      `SELECT j.*, o.estimated_travel_minutes, o.order_id
+       FROM shipper_job_board j
+       LEFT JOIN shop_orders o ON j.ref_order_id = o.order_id
+       WHERE j.job_id::text = $1::text AND j.assigned_account_id::text = $2::text
+       FOR UPDATE`,
+      [String(job_id), String(account_id)]
+    );
+    if (jRes.rowCount === 0) throw new Error("ไม่พบงานของคุณ");
+    const job = jRes.rows[0];
+
+    const baseMapMin = Math.max(1, Number(map_estimated_minutes || job.estimated_travel_minutes || 10));
+    const totalAllowedMin = baseMapMin + 5; // เวลาแผนที่ + 5 นาทีตามกฎ
+
+    const upd = await client.query(
+      `UPDATE shipper_job_board
+       SET status = 'PICKED_UP',
+           shipper_pickup_selfie = $2,
+           shipper_pickup_at = NOW(),
+           delivery_deadline_at = NOW() + ($3 || ' minutes')::interval,
+           updated_at = NOW()
+       WHERE job_id::text = $1::text
+       RETURNING *`,
+      [String(job_id), String(selfie_photo_url), String(totalAllowedMin)]
+    );
+
+    if (job.ref_order_id) {
+      await client.query(
+        `UPDATE shop_orders SET status = 'DELIVERING', updated_at = NOW() WHERE order_id::text = $1::text`,
+        [String(job.ref_order_id)]
+      );
+      await client.query(
+        `INSERT INTO shop_order_status_logs (order_id, from_status, to_status, actor_account_id, actor_role, note)
+         VALUES ($1::uuid, 'READY_FOR_PICKUP', 'DELIVERING', $2::uuid, 'SHIPPER', $3)`,
+        [
+          String(job.ref_order_id),
+          String(account_id),
+          `ไรเดอร์รับสินค้าและเซลฟี่ยืนยันแล้ว กำหนดส่งภายใน ${totalAllowedMin} นาที`,
+        ]
+      );
+    }
+
+    await client.query("COMMIT");
+    res.json({
+      success: true,
+      message: `รับสินค้าสำเร็จ! เริ่มจับเวลาจัดส่ง ${totalAllowedMin} นาที`,
+      job: upd.rows[0],
+      total_allowed_minutes: totalAllowedMin,
+    });
+  } catch (err) {
+    await client.query("ROLLBACK");
+    res.status(400).json({ success: false, message: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+// 5. บันทึกพิกัด GPS เรียลไทม์ระหว่างส่ง + ตรวจจับรถหยุดนิ่งผิดปกติ (หลักฐานเจตนาช้า)
+router.post("/delivery/shipper/location", async (req, res) => {
+  const { job_id, account_id, lat, lng, speed_kmh = 0 } = req.body || {};
+  const pool = getPool(req);
+  try {
+    if (!job_id || !account_id || !lat || !lng) {
+      return res.status(400).json({ success: false, message: "ข้อมูลพิกัดไม่ครบ" });
+    }
+    const lastRes = await pool.query(
+      `SELECT lat, lng FROM shipper_job_gps_logs WHERE job_id::text = $1::text ORDER BY recorded_at DESC LIMIT 1`,
+      [String(job_id)]
+    );
+    let isStationary = false;
+    if (lastRes.rowCount > 0) {
+      const movedMeters = calcDistanceMeters(lastRes.rows[0].lat, lastRes.rows[0].lng, lat, lng);
+      if (movedMeters < 15 && Number(speed_kmh) < 3) isStationary = true;
+    }
+
+    await pool.query(
+      `INSERT INTO shipper_job_gps_logs (job_id, account_id, lat, lng, speed_kmh, is_stationary)
+       VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6)`,
+      [String(job_id), String(account_id), Number(lat), Number(lng), Number(speed_kmh), isStationary]
+    );
+    res.json({ success: true });
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
+
+// 6. ฝั่งลูกค้าเลือกวิธีรับสินค้า ("รับด้วยตนเอง" หรือ "ฝากวางไว้ที่...") -> แจ้งคนขับทันที
+router.post("/delivery/buyer/preference", async (req, res) => {
+  const { job_id, order_id, buyer_account_id, delivery_mode, drop_note = "" } = req.body || {};
+  const pool = getPool(req);
+  try {
+    const mode = delivery_mode === "LEAVE_AT_DROP" ? "LEAVE_AT_DROP" : "HAND_TO_ME";
+    const upd = await pool.query(
+      `UPDATE shipper_job_board
+       SET buyer_delivery_mode = $1,
+           buyer_drop_note = $2,
+           buyer_preference_updated_at = NOW(),
+           updated_at = NOW()
+       WHERE ($3::text IS NOT NULL AND job_id::text = $3::text)
+          OR ($4::text IS NOT NULL AND ref_order_id::text = $4::text)
+       RETURNING *`,
+      [mode, String(drop_note || ""), job_id ? String(job_id) : null, order_id ? String(order_id) : null]
+    );
+    if (upd.rowCount === 0) throw new Error("ไม่พบงานจัดส่งของออเดอร์นี้");
+    res.json({
+      success: true,
+      message: mode === "LEAVE_AT_DROP" ? "แจ้งคนขับให้ฝากวางสินค้าเรียบร้อยแล้ว" : "แจ้งคนขับว่าจะรับด้วยตนเองเรียบร้อยแล้ว",
+      job: upd.rows[0],
+    });
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
+
+// 7. ไรเดอร์ถึงที่หมาย -> ถ่ายรูปส่งสินค้า + คำนวณก่อน/เกินเวลา + แจ้งลูกค้า + ตั้งนับถอยหลังรอยืนยัน 5 นาที
+router.post("/delivery/shipper/dropoff", async (req, res) => {
+  const { job_id, account_id, dropoff_photo_url } = req.body || {};
+  const pool = getPool(req);
+  const client = await pool.connect();
+  try {
+    if (!dropoff_photo_url) throw new Error("กรุณาถ่ายรูปจุดส่งมอบสินค้าก่อนกดจบงาน");
+    await client.query("BEGIN");
+
+    const jRes = await client.query(
+      `SELECT * FROM shipper_job_board WHERE job_id::text = $1::text AND assigned_account_id::text = $2::text FOR UPDATE`,
+      [String(job_id), String(account_id)]
+    );
+    if (jRes.rowCount === 0) throw new Error("ไม่พบงานของคุณ");
+    const job = jRes.rows[0];
+
+    const nowMs = Date.now();
+    const deadlineMs = job.delivery_deadline_at ? new Date(job.delivery_deadline_at).getTime() : nowMs;
+    // บวก = ส่งก่อนเวลา (นาที), ลบ = ส่งเกินเวลา (นาที)
+    const diffMinutes = Math.round((deadlineMs - nowMs) / 60000);
+
+    const upd = await client.query(
+      `UPDATE shipper_job_board
+       SET status = 'DELIVERED_PENDING_CONFIRM',
+           shipper_dropoff_photo = $2,
+           shipper_dropoff_at = NOW(),
+           delivery_time_diff_minutes = $3,
+           buyer_confirm_deadline_at = NOW() + INTERVAL '5 minutes',
+           updated_at = NOW()
+       WHERE job_id::text = $1::text
+       RETURNING *`,
+      [String(job_id), String(dropoff_photo_url), diffMinutes]
+    );
+
+    if (job.ref_order_id) {
+      await client.query(
+        `UPDATE shop_orders SET status = 'DELIVERED', updated_at = NOW() WHERE order_id::text = $1::text`,
+        [String(job.ref_order_id)]
+      );
+      const timeLabel =
+        diffMinutes >= 0 ? `ส่งก่อนกำหนด ${diffMinutes} นาที` : `ส่งช้ากว่ากำหนด ${Math.abs(diffMinutes)} นาที`;
+      await client.query(
+        `INSERT INTO shop_order_status_logs (order_id, from_status, to_status, actor_account_id, actor_role, note)
+         VALUES ($1::uuid, 'DELIVERING', 'DELIVERED', $2::uuid, 'SHIPPER', $3)`,
+        [
+          String(job.ref_order_id),
+          String(account_id),
+          `ไรเดอร์ส่งสินค้าถึงที่หมายพร้อมถ่ายรูปแล้ว (${timeLabel}) รอลูกค้ายืนยันใน 5 นาที`,
+        ]
+      );
+    }
+
+    await client.query("COMMIT");
+    res.json({
+      success: true,
+      job: upd.rows[0],
+      delivery_time_diff_minutes: diffMinutes,
+      timing_text:
+        diffMinutes >= 0
+          ? `ส่งตรงเวลา (ก่อนกำหนด ${diffMinutes} นาที)`
+          : `ส่งเกินเวลา ${Math.abs(diffMinutes)} นาที`,
+    });
+  } catch (err) {
+    await client.query("ROLLBACK");
+    res.status(400).json({ success: false, message: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+// 8. ลูกค้ากดยืนยันรับสินค้า + ให้รีวิวดาว -> โอนเงินไรเดอร์ทันที + ตั้งรอบจ่ายเงินร้านค้า
+router.post("/delivery/buyer/confirm", async (req, res) => {
+  const { job_id, order_id, rating = 5, review_note = "" } = req.body || {};
+  const pool = getPool(req);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const findRes = await client.query(
+      `SELECT job_id FROM shipper_job_board
+       WHERE ($1::text IS NOT NULL AND job_id::text = $1::text)
+          OR ($2::text IS NOT NULL AND ref_order_id::text = $2::text)
+       LIMIT 1`,
+      [job_id ? String(job_id) : null, order_id ? String(order_id) : null]
+    );
+    if (findRes.rowCount === 0) throw new Error("ไม่พบข้อมูลงานจัดส่ง");
+
+    const completedJob = await finalizeJobAndPayout(client, {
+      jobId: findRes.rows[0].job_id,
+      confirmType: "BUYER_MANUAL",
+      rating,
+      reviewNote,
+    });
+
+    await client.query("COMMIT");
+    res.json({
+      success: true,
+      message: "ยืนยันรับสินค้าและให้คะแนนเรียบร้อยแล้ว ระบบโอนค่าส่งให้คนขับทันที",
+      job: completedJob,
+    });
+  } catch (err) {
+    await client.query("ROLLBACK");
+    res.status(400).json({ success: false, message: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+// 9. กรณีส่งเกินเวลามากกว่า 5 นาที: ลูกค้าใช้สิทธิ์ปฏิเสธรับ + ตรวจหลักฐาน GPS เจตนาช้าจริง -> หักเงินประกันไรเดอร์คืนลูกค้า
+router.post("/delivery/buyer/reject-late", async (req, res) => {
+  const { job_id, order_id, reason = "ส่งสินค้าล่าช้าเกิน 5 นาที" } = req.body || {};
+  const pool = getPool(req);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const jRes = await client.query(
+      `SELECT j.*, o.total_amount, o.subtotal_amount, o.buyer_account_id, o.order_no
+       FROM shipper_job_board j
+       JOIN shop_orders o ON j.ref_order_id = o.order_id
+       WHERE ($1::text IS NOT NULL AND j.job_id::text = $1::text)
+          OR ($2::text IS NOT NULL AND j.ref_order_id::text = $2::text)
+       FOR UPDATE`,
+      [job_id ? String(job_id) : null, order_id ? String(order_id) : null]
+    );
+    if (jRes.rowCount === 0) throw new Error("ไม่พบข้อมูลงานจัดส่ง");
+    const job = jRes.rows[0];
+
+    const diffMin = Number(job.delivery_time_diff_minutes || 0);
+    if (diffMin >= -5) {
+      throw new Error("ยังไม่เกินเวลา 5 นาทีตามเงื่อนไข ไม่สามารถปฏิเสธรับด้วยเหตุผลส่งช้าได้");
+    }
+
+    // ตรวจสอบหลักฐาน GPS ว่ารถหยุดนิ่งผิดปกติเกิน 40% ของจุดบันทึกหรือไม่
+    const gpsStat = await client.query(
+      `SELECT COUNT(*)::int AS total_pts,
+              COUNT(*) FILTER (WHERE is_stationary = TRUE)::int AS stationary_pts
+       FROM shipper_job_gps_logs WHERE job_id::text = $1::text`,
+      [String(job.job_id)]
+    );
+    const totalPts = gpsStat.rows[0]?.total_pts || 0;
+    const stationaryPts = gpsStat.rows[0]?.stationary_pts || 0;
+    const intentionalSlow = totalPts === 0 || stationaryPts / totalPts >= 0.4;
+
+    if (!intentionalSlow) {
+      // หลักฐาน GPS ยังไม่ชัดว่ามีเจตนาช้า -> ส่งเข้าสถานะตรวจสอบข้อพิพาท
+      await client.query(
+        `UPDATE shipper_job_board
+         SET late_dispute_status = 'UNDER_REVIEW',
+             late_dispute_reason = $2,
+             updated_at = NOW()
+         WHERE job_id::text = $1::text`,
+        [String(job.job_id), String(reason)]
+      );
+      await client.query("COMMIT");
+      return res.json({
+        success: true,
+        dispute_status: "UNDER_REVIEW",
+        message: "บันทึกคำร้องปฏิเสธรับแล้ว ระบบกำลังตรวจสอบหลักฐานพิกัด GPS ของผู้ส่ง",
+      });
+    }
+
+    // หลักฐานชัดว่ามีเจตนาช้าจริง: หักเงินประกันไรเดอร์จ่ายค่าสินค้าแทนลูกค้า + คืนเงินเต็มจำนวนให้ลูกค้า
+    const penalty = Math.min(
+      Number(job.item_collateral_amount || 0),
+      Number(job.subtotal_amount || job.total_amount || 0)
+    );
+
+    if (job.assigned_account_id && penalty > 0) {
+      await client.query(
+        `UPDATE wallets
+         SET locked_balance = GREATEST(0, COALESCE(locked_balance, 0) - $1), updated_at = NOW()
+         WHERE account_id::text = $2::text`,
+        [penalty, String(job.assigned_account_id)]
+      );
+    }
+
+    // คืนเงินเต็มจำนวนเข้ากระเป๋าผู้ซื้อ
+    const buyerW = await client.query(
+      `SELECT wallet_id, balance, COALESCE(locked_balance, 0) AS locked_balance
+       FROM wallets WHERE account_id::text = $1::text LIMIT 1 FOR UPDATE`,
+      [String(job.buyer_account_id)]
+    );
+    if (buyerW.rowCount > 0) {
+      const bw = buyerW.rows[0];
+      const refundAmt = Number(job.total_amount || 0);
+      const balBefore = Number(bw.balance || 0);
+      const balAfter = Number((balBefore + refundAmt).toFixed(2));
+      const newLocked = Math.max(0, Number((Number(bw.locked_balance || 0) - refundAmt).toFixed(2)));
+
+      await client.query(
+        `UPDATE wallets SET balance = $1, locked_balance = $2, updated_at = NOW() WHERE wallet_id::text = $3::text`,
+        [balAfter, newLocked, String(bw.wallet_id)]
+      );
+      await client.query(
+        `INSERT INTO wallet_transactions (
+            wallet_id, account_id, tx_ref, tx_type, direction,
+            amount, balance_before, balance_after,
+            reference_type, reference_id, counterparty_name, description, status, created_by
+         ) VALUES ($1,$2,$3,'LATE_DELIVERY_REFUND','IN',$4,$5,$6,'SHOP_ORDER',$7,'ประกันส่งช้า Banrao',$8,'COMPLETED',$2)`,
+        [
+          String(bw.wallet_id),
+          String(job.buyer_account_id),
+          `REFUND-LATE-${job.order_no}`,
+          refundAmt,
+          balBefore,
+          balAfter,
+          String(job.ref_order_id),
+          `คืนเงินเต็มจำนวนกรณีส่งช้าเกิน 5 นาที ออเดอร์ #${job.order_no}`,
+        ]
+      );
+    }
+
+    await client.query(
+      `UPDATE shipper_job_board
+       SET status = 'CANCELLED_LATE_PENALTY',
+           collateral_status = 'FORFEITED_TO_BUYER',
+           late_dispute_status = 'PENALTY_APPLIED',
+           late_dispute_reason = $2,
+           late_penalty_amount = $3,
+           updated_at = NOW()
+       WHERE job_id::text = $1::text`,
+      [String(job.job_id), String(reason), penalty]
+    );
+
+    await client.query(
+      `UPDATE shop_orders SET status = 'CANCELLED_LATE', escrow_status = 'REFUNDED', updated_at = NOW()
+       WHERE order_id::text = $1::text`,
+      [String(job.ref_order_id)]
+    );
+
+    // บันทึกประวัติส่งช้ามีเจตนาให้ร้านค้าเห็น
+    if (job.assigned_account_id) {
+      await client.query(
+        `INSERT INTO delivery_behavior_metrics (
+            account_id, shipper_late_count, shipper_intentional_late_count, updated_at
+         ) VALUES ($1::uuid, 1, 1, NOW())
+         ON CONFLICT (account_id) DO UPDATE SET
+            shipper_late_count = delivery_behavior_metrics.shipper_late_count + 1,
+            shipper_intentional_late_count = delivery_behavior_metrics.shipper_intentional_late_count + 1,
+            updated_at = NOW()`,
+        [String(job.assigned_account_id)]
+      );
+    }
+
+    await client.query("COMMIT");
+    res.json({
+      success: true,
+      message: "ดำเนินการคืนเงินเต็มจำนวนให้ลูกค้า และหักค่าปรับประกันสินค้าจากผู้ส่งเรียบร้อยแล้ว",
+    });
+  } catch (err) {
+    await client.query("ROLLBACK");
+    res.status(400).json({ success: false, message: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+// 10. ดูข้อมูลติดตามสถานะออเดอร์แบบเรียลไทม์ (ใช้ร่วมกันทั้ง ลูกค้า / ร้านค้า / ไรเดอร์)
+router.get("/delivery/track/:order_id", async (req, res) => {
+  const pool = getPool(req);
+  try {
+    const ordRes = await pool.query(
+      `SELECT o.*, s.shop_name, s.lat AS shop_lat, s.lng AS shop_lng,
+              bm.buyer_total_orders, bm.buyer_leave_at_drop_count, bm.buyer_auto_accept_count
+       FROM shop_orders o
+       JOIN shops s ON o.shop_id = s.shop_id
+       LEFT JOIN delivery_behavior_metrics bm ON o.buyer_account_id = bm.account_id
+       WHERE o.order_id::text = $1::text LIMIT 1`,
+      [String(req.params.order_id)]
+    );
+    if (ordRes.rowCount === 0) return res.status(404).json({ success: false, message: "ไม่พบคำสั่งซื้อ" });
+
+    const jobRes = await pool.query(
+      `SELECT j.*, sp.full_name AS shipper_name, sp.phone AS shipper_phone, sp.vehicle_plate,
+              sm.shipper_total_deliveries, sm.shipper_on_time_count, sm.shipper_late_count,
+              sm.shipper_rating_sum, sm.shipper_rating_count
+       FROM shipper_job_board j
+       LEFT JOIN shipper_profiles sp ON j.assigned_shipper_id = sp.shipper_id
+       LEFT JOIN delivery_behavior_metrics sm ON j.assigned_account_id = sm.account_id
+       WHERE j.ref_order_id::text = $1::text
+       ORDER BY j.created_at DESC LIMIT 1`,
+      [String(req.params.order_id)]
+    );
+
+    let latestGps = null;
+    if (jobRes.rowCount > 0) {
+      const gpsRes = await pool.query(
+        `SELECT lat, lng, speed_kmh, recorded_at FROM shipper_job_gps_logs
+         WHERE job_id::text = $1::text ORDER BY recorded_at DESC LIMIT 1`,
+        [String(jobRes.rows[0].job_id)]
+      );
+      latestGps = gpsRes.rows[0] || null;
+    }
+
+    res.json({
+      success: true,
+      order: ordRes.rows[0],
+      job: jobRes.rows[0] || null,
+      latest_gps: latestGps,
+    });
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
+
+// ตัวทำงานอัตโนมัติทุก 30 วินาที:
+// (A) ยืนยันรับสินค้าอัตโนมัติเมื่อครบ 5 นาทีแล้วลูกค้าไม่กดรับ
+// (B) โอนเงินค่าสินค้าเข้ากระเป๋าร้านค้าอัตโนมัติเมื่อถึงเวลาที่ตั้งกฎไว้หลังบ้าน
+function startDeliveryAutomationWorker(pgPool) {
+  if (!pgPool || pgPool._deliveryWorkerStarted) return;
+  pgPool._deliveryWorkerStarted = true;
+
+  setInterval(async () => {
+    const client = await pgPool.connect();
+    try {
+      // (A) Auto-accept งานที่ส่งถึงเกิน 5 นาที
+      const dueJobs = await client.query(
+        `SELECT job_id FROM shipper_job_board
+         WHERE status = 'DELIVERED_PENDING_CONFIRM'
+           AND buyer_confirm_deadline_at IS NOT NULL
+           AND buyer_confirm_deadline_at <= NOW()
+         LIMIT 20`
+      );
+      for (const row of dueJobs.rows) {
+        try {
+          await client.query("BEGIN");
+          await finalizeJobAndPayout(client, {
+            jobId: row.job_id,
+            confirmType: "AUTO_TIMEOUT_5M",
+            rating: 5,
+            reviewNote: "ระบบยืนยันรับสินค้าอัตโนมัติ (ครบ 5 นาที)",
+          });
+          await client.query("COMMIT");
+        } catch {
+          await client.query("ROLLBACK");
+        }
+      }
+
+      // (B) โอนเงินร้านค้าที่ครบกำหนดเวลาจ่ายตามกฎหลังบ้าน
+      const duePayouts = await client.query(
+        `SELECT * FROM merchant_settlement_queue
+         WHERE status = 'PENDING_RELEASE' AND scheduled_release_at <= NOW()
+         LIMIT 20`
+      );
+      for (const p of duePayouts.rows) {
+        try {
+          await client.query("BEGIN");
+          const lockP = await client.query(
+            `SELECT * FROM merchant_settlement_queue WHERE settlement_id = $1 AND status = 'PENDING_RELEASE' FOR UPDATE`,
+            [p.settlement_id]
+          );
+          if (lockP.rowCount > 0) {
+            const mw = await client.query(
+              `SELECT wallet_id, balance FROM wallets
+               WHERE account_id::text = $1::text AND (status IS NULL OR status = 'ACTIVE')
+               ORDER BY created_at ASC LIMIT 1 FOR UPDATE`,
+              [String(p.merchant_account_id)]
+            );
+            if (mw.rowCount > 0) {
+              const w = mw.rows[0];
+              const balBefore = Number(w.balance || 0);
+              const amt = Number(p.net_payout_amount || 0);
+              const balAfter = Number((balBefore + amt).toFixed(2));
+              const txRef = `SHOP-SETTLE-${p.settlement_id}`;
+
+              await client.query(
+                `UPDATE wallets SET balance = $1, updated_at = NOW() WHERE wallet_id::text = $2::text`,
+                [balAfter, String(w.wallet_id)]
+              );
+              await client.query(
+                `INSERT INTO wallet_transactions (
+                    wallet_id, account_id, tx_ref, tx_type, direction,
+                    amount, balance_before, balance_after,
+                    reference_type, reference_id, counterparty_name, description, status, created_by
+                 ) VALUES ($1,$2,$3,'MERCHANT_ORDER_SETTLEMENT','IN',$4,$5,$6,'SHOP_ORDER',$7,'ระบบชำระเงินร้านค้า Banrao',$8,'COMPLETED',$2)`,
+                [
+                  String(w.wallet_id),
+                  String(p.merchant_account_id),
+                  txRef,
+                  amt,
+                  balBefore,
+                  balAfter,
+                  String(p.order_id),
+                  `โอนเงินค่าสินค้าสุทธิเข้ากระเป๋าร้านค้า (Settlement #${p.settlement_id})`,
+                ]
+              );
+              await client.query(
+                `UPDATE merchant_settlement_queue
+                 SET status = 'RELEASED', released_at = NOW(), wallet_tx_ref = $2
+                 WHERE settlement_id = $1`,
+                [p.settlement_id, txRef]
+              );
+            }
+          }
+          await client.query("COMMIT");
+        } catch {
+          await client.query("ROLLBACK");
+        }
+      }
+    } catch (err) {
+      console.error("[DeliveryAutomationWorker] error:", err.message);
+    } finally {
+      client.release();
+    }
+  }, 30000);
+}
+
+router.startDeliveryAutomationWorker = startDeliveryAutomationWorker;
+module.exports = router;
