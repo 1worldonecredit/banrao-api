@@ -921,16 +921,20 @@ router.get("/shipper/jobs/board", async (req, res) => {
   }
 });
 
+
+
 router.post("/shipper/jobs/:job_id/accept", async (req, res) => {
   const { account_id } = req.body || {};
   const pool = getPool(req);
   const client = await pool.connect();
   try {
+    if (!account_id) throw new Error("ไม่พบข้อมูลบัญชีผู้ใช้งาน (account_id)");
+
     await client.query("BEGIN");
 
     const pRes = await client.query(
-      `SELECT * FROM shipper_profiles WHERE account_id = $1 FOR UPDATE`,
-      [account_id]
+      `SELECT * FROM shipper_profiles WHERE account_id::text = $1::text FOR UPDATE`,
+      [String(account_id)]
     );
     if (pRes.rowCount === 0) throw new Error("ไม่พบโปรไฟล์ Shipper ของคุณ");
     const shipper = pRes.rows[0];
@@ -943,8 +947,8 @@ router.post("/shipper/jobs/:job_id/accept", async (req, res) => {
     if (!comp.can_accept_jobs) throw new Error(comp.blockers[0]);
 
     const jRes = await client.query(
-      `SELECT * FROM shipper_job_board WHERE job_id = $1 FOR UPDATE`,
-      [req.params.job_id]
+      `SELECT * FROM shipper_job_board WHERE job_id::text = $1::text FOR UPDATE`,
+      [String(req.params.job_id)]
     );
     if (jRes.rowCount === 0) throw new Error("ไม่พบงานนี้ในกระดาน");
     const job = jRes.rows[0];
@@ -955,10 +959,10 @@ router.post("/shipper/jobs/:job_id/accept", async (req, res) => {
     if (collateral > 0) {
       const wRes = await client.query(
         `SELECT wallet_id, balance, COALESCE(locked_balance, 0) AS locked_balance
-         FROM wallets WHERE account_id = $1 AND (status IS NULL OR status = 'ACTIVE')
+         FROM wallets WHERE account_id::text = $1::text AND (status IS NULL OR status = 'ACTIVE')
          ORDER BY CASE WHEN owner_type IN ('PERSONAL','USER','CITIZEN') THEN 0 ELSE 1 END, created_at ASC
          LIMIT 1 FOR UPDATE`,
-        [account_id]
+        [String(account_id)]
       );
       if (wRes.rowCount === 0) throw new Error("ไม่พบกระเป๋า Banrao Wallet");
       const w = wRes.rows[0];
@@ -973,8 +977,8 @@ router.post("/shipper/jobs/:job_id/accept", async (req, res) => {
       colTxRef = `COL-LOCK-${job.job_no}`;
 
       await client.query(
-        `UPDATE wallets SET balance = $1, locked_balance = $2, updated_at = NOW() WHERE wallet_id = $3`,
-        [balAfter, newLocked, w.wallet_id]
+        `UPDATE wallets SET balance = $1, locked_balance = $2, updated_at = NOW() WHERE wallet_id::text = $3::text`,
+        [balAfter, newLocked, String(w.wallet_id)]
       );
       await client.query(
         `INSERT INTO wallet_transactions (
@@ -983,7 +987,7 @@ router.post("/shipper/jobs/:job_id/accept", async (req, res) => {
             reference_type, reference_id, counterparty_name, description, status, created_by
          ) VALUES ($1,$2,$3,'SHIPPER_COLLATERAL_HOLD','OUT',$4,$5,$6,'SHIPPER_JOB',$7,'ระบบประกันสินค้าบ้านเรา',$8,'HELD',$2)`,
         [
-          w.wallet_id,
+          String(w.wallet_id),
           String(account_id),
           colTxRef,
           collateral,
@@ -999,22 +1003,22 @@ router.post("/shipper/jobs/:job_id/accept", async (req, res) => {
     const updJob = await client.query(
       `UPDATE shipper_job_board
        SET status = 'ACCEPTED',
-           assigned_shipper_id = $1,
-           assigned_account_id = $2,
+           assigned_shipper_id = $1::uuid,
+           assigned_account_id = $2::uuid,
            pickup_verify_code = $3,
            collateral_tx_ref = $4,
            collateral_status = $5,
            accepted_at = NOW(),
            updated_at = NOW()
-       WHERE job_id = $6
+       WHERE job_id::text = $6::text
        RETURNING *`,
       [
-        shipper.shipper_id,
-        account_id,
+        String(shipper.shipper_id),
+        String(account_id),
         verifyCode,
         colTxRef,
         collateral > 0 ? "LOCKED" : "NONE",
-        job.job_id,
+        String(job.job_id),
       ]
     );
 
@@ -1032,6 +1036,7 @@ router.post("/shipper/jobs/:job_id/accept", async (req, res) => {
     client.release();
   }
 });
+
 
 router.post("/shipper/jobs/:job_id/complete", async (req, res) => {
   const { account_id } = req.body || {};
