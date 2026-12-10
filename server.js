@@ -16223,7 +16223,7 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
         // ฐานคำนวณ GP = ยอดขายรวม - ค่าการตลาด (แยกส่วนกันชัดเจน)
         const gpBaseAmount = Number(Math.max(0, subtotalAmount - affiliateFeeAmount).toFixed(2));
 
-        // 4) ดึงค่าบริการกลางและคำนวณระยะทาง/ค่าส่ง/เวลาเดินทาง/ค่า GP
+       // 4) ดึงค่าบริการกลางและค่าจัดส่งจาก sys_shipper_settings (ให้ตรงกับหน้า Admin Shipper)
         const feeRes = await client.query(
             `SELECT * FROM sys_shop_fee_settings ORDER BY setting_id ASC LIMIT 1`
         );
@@ -16231,13 +16231,18 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
             gp_percent: 10,
             system_fee_percent: 2,
             buyer_service_fee: 0,
-            delivery_base_fee: 10,
+            delivery_base_fee: 25,
             delivery_per_km_fee: 10,
-            rider_fee_percent: 10,
+            rider_fee_percent: 15,
             sla_accept_minutes: 5,
             sla_prep_minutes: 15,
             sla_pack_minutes: 5
         };
+
+        const shipperCfgRes = await client.query(
+            `SELECT * FROM sys_shipper_settings WHERE setting_key = 'GLOBAL_SHIPPER_CONFIG' LIMIT 1`
+        );
+        const shipCfg = shipperCfgRes.rows[0] || {};
 
         let distanceKm = 0;
         let deliveryFee = 0;
@@ -16256,27 +16261,41 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
                         Math.sin(dLng / 2) ** 2;
                 distanceKm = 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
             }
-            const baseFee = Number(fee.delivery_base_fee || 10);
-            const perKmFee = Number(fee.delivery_per_km_fee || 10);
-            deliveryFee = Math.max(baseFee, Math.ceil(distanceKm) * perKmFee);
-            // ประมาณการเวลาเดินทาง (เฉลี่ย 30 กม./ชม. + เวลาเผื่อรับส่ง 5 นาที)
+
+            const firstKmFee = Number(
+                shipCfg.base_fee_first_km ?? fee.delivery_base_fee ?? 25
+            );
+            const perMeterFee = Number(shipCfg.per_meter_fee ?? 0);
+            const perKmFee =
+                perMeterFee > 0
+                    ? perMeterFee * 1000
+                    : Number(fee.delivery_per_km_fee ?? 10);
+
+            const extraMeters = Math.max(0, Math.round(distanceKm * 1000) - 1000);
+            const extraKm = Math.max(0, Math.ceil(distanceKm) - 1);
+            const rawDeliveryFee =
+                perMeterFee > 0
+                    ? firstKmFee + extraMeters * perMeterFee
+                    : firstKmFee + extraKm * perKmFee;
+
+            deliveryFee = Number(Math.max(firstKmFee, rawDeliveryFee).toFixed(2));
             estimatedTravelMinutes = Math.max(5, Math.ceil((distanceKm / 30) * 60) + 5);
         }
 
         const buyerServiceFee = Number(fee.buyer_service_fee || 0);
         const totalAmount = Number((subtotalAmount + deliveryFee + buyerServiceFee).toFixed(2));
 
-       const gpPercent = Number(fee.gp_percent || 0);
+        const gpPercent = Number(fee.gp_percent || 0);
         const systemFeePercent = Number(fee.system_fee_percent || 0);
-        // คิด GP และค่าบริการระบบจากฐานที่ลบค่าการตลาดออกแล้วเท่านั้น
         const gpAmount = Number(((gpBaseAmount * gpPercent) / 100).toFixed(2));
         const systemFeeAmount = Number(((gpBaseAmount * systemFeePercent) / 100).toFixed(2));
-        // ถ้ามีนักรีวิว (promoter_account_id) ยอดร้านค้าจะหักค่าการตลาดไปจ่ายนักรีวิว / ถ้าขายตรงร้านรับส่วนต่างคืนเต็ม (ไม่โดน GP ซ้ำ)
         const payableAffiliateFee = promoter_account_id ? affiliateFeeAmount : 0;
         const merchantNetAmount = Number(
             Math.max(0, subtotalAmount - payableAffiliateFee - gpAmount - systemFeeAmount).toFixed(2)
         );
-        const riderFeePercent = Number(fee.rider_fee_percent || 0);
+        const riderFeePercent = Number(
+            shipCfg.gp_percent ?? fee.rider_fee_percent ?? 15
+        );
         const riderNetAmount = Number((deliveryFee * (1 - riderFeePercent / 100)).toFixed(2));
 
         // 5) ล็อกกระเป๋าเงินผู้ซื้อ (FOR UPDATE) + ตรวจสอบยอดเงิน + โยกเข้า locked_balance (Escrow)
