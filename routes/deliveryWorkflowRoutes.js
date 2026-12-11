@@ -194,7 +194,6 @@ async function finalizeJobAndPayout(client, { jobId, confirmType, rating = null,
 
   return upd.rows[0];
 }
-
 // 1. ไรเดอร์กด "ถึงร้านแล้ว" -> เปิด QR Code ให้ร้านสแกน
 router.post("/delivery/shipper/arrived-shop", async (req, res) => {
   const { job_id, account_id } = req.body || {};
@@ -245,13 +244,16 @@ router.post("/delivery/merchant/scan", async (req, res) => {
       `SELECT j.*,
               sp.full_name AS shipper_name,
               sp.phone AS shipper_phone,
-              sp.vehicle_plate,
-              sp.vehicle_type,
+              COALESCE(to_jsonb(sp)->>'license_plate', to_jsonb(sp)->>'vehicle_plate') AS vehicle_plate,
+              COALESCE(to_jsonb(sp)->>'license_plate', to_jsonb(sp)->>'vehicle_plate') AS license_plate,
+              to_jsonb(sp)->>'vehicle_type' AS vehicle_type,
               COALESCE(
-                to_jsonb(sp)->>'face_photo_url',
-                to_jsonb(sp)->>'selfie_url',
-                to_jsonb(sp)->>'profile_photo_url',
-                to_jsonb(up)->>'avatar_url',
+                NULLIF(to_jsonb(sp)->>'avatar_url', ''),
+                NULLIF(to_jsonb(sp)->>'face_photo_url', ''),
+                NULLIF(to_jsonb(sp)->>'selfie_url', ''),
+                NULLIF(to_jsonb(sp)->>'profile_photo_url', ''),
+                NULLIF(to_jsonb(up)->>'profile_image', ''),
+                NULLIF(to_jsonb(up)->>'avatar_url', ''),
                 ''
               ) AS driver_face_photo,
               m.shipper_total_deliveries,
