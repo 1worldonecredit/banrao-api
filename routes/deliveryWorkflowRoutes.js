@@ -1907,7 +1907,6 @@ router.get("/merchant/riders-availability/:shop_id", async (req, res) => {
     res.status(400).json({ success: false, message: err.message });
   }
 });
-
 // ==================== 2. ร้านค้ากด "แพ็คสำเร็จ -> เรียกรถ" (เลือกโพสต์ลง Board ทั่วไป หรือ เรียกตรงรถที่พึงพอใจ) ====================
 router.post("/merchant/orders/:order_id/dispatch", async (req, res) => {
   const { order_id } = req.params;
@@ -1916,6 +1915,7 @@ router.post("/merchant/orders/:order_id/dispatch", async (req, res) => {
     dispatch_mode = "BOARD", // 'BOARD' | 'PREFERRED_RIDER'
     target_shipper_account_id = null,
     packed_photo_url = null,
+    after_pack_url = null,
   } = req.body || {};
 
   const pool = getPool(req);
@@ -1941,7 +1941,6 @@ router.post("/merchant/orders/:order_id/dispatch", async (req, res) => {
         throw new Error("กรุณาเลือกรถ/ไรเดอร์ที่ต้องการเรียกใช้บริการ");
       }
 
-      // ตรวจสอบซ้ำอีกรอบว่าไรเดอร์ไม่ได้เพิ่งกดรับงานอื่นหรือปิดรับงานไปเมื่อเสี้ยววินาทีที่แล้ว
       const busyCheck = await client.query(
         `SELECT job_no FROM shipper_job_board
          WHERE assigned_account_id::text = $1::text
@@ -1975,15 +1974,42 @@ router.post("/merchant/orders/:order_id/dispatch", async (req, res) => {
       targetRiderName = prof.full_name || "ไรเดอร์ประจำร้าน";
     }
 
-    // อัปเดตสถานะออเดอร์ร้านค้าเป็น READY_FOR_PICKUP
+    // ถ้ามีรูปหลังแพ็คส่งมาและยังไม่เป็น URL ของ R2 ให้แนบ/อัปโหลดผ่าน R2 helper ของโปรเจกต์ (ถ้ามี)
+    const incomingPhoto = packed_photo_url || after_pack_url || null;
+    let r2PhotoUrl = incomingPhoto;
+    if (
+      incomingPhoto &&
+      typeof incomingPhoto === "string" &&
+      incomingPhoto.startsWith("data:image/") &&
+      typeof uploadBufferToR2 === "function"
+    ) {
+      const matches = incomingPhoto.match(/^data:(image\/\w+);base64,(.+)$/);
+      if (matches) {
+        const mime = matches[1];
+        const ext = mime.split("/")[1] || "jpg";
+        const buf = Buffer.from(matches[2], "base64");
+        r2PhotoUrl = await uploadBufferToR2(
+          buf,
+          `shops/orders/packed-${order.order_id}-${Date.now()}.${ext}`,
+          mime
+        );
+      }
+    }
+
+    // อัปเดตสถานะออเดอร์ร้านค้าเป็น READY_FOR_PICKUP (ไม่แตะคอลัมน์ packed_photo_url ที่ไม่มีในตาราง)
     await client.query(
       `UPDATE shop_orders
        SET status = 'READY_FOR_PICKUP',
-           packed_photo_url = COALESCE($2, packed_photo_url),
            updated_at = NOW()
        WHERE order_id::text = $1::text`,
-      [String(order_id), packed_photo_url || null]
+      [String(order_id)]
     );
+
+    const normalizedMode = dispatch_mode === "PREFERRED_RIDER" ? "PREFERRED_RIDER" : "BOARD";
+    const targetAccountParam =
+      normalizedMode === "PREFERRED_RIDER" && target_shipper_account_id
+        ? String(target_shipper_account_id)
+        : null;
 
     // ตรวจสอบว่ามีใบงานใน shipper_job_board แล้วหรือยัง
     const existingJob = await client.query(
@@ -1997,16 +2023,12 @@ router.post("/merchant/orders/:order_id/dispatch", async (req, res) => {
         `UPDATE shipper_job_board
          SET status = 'OPEN',
              dispatch_mode = $2,
-             target_shipper_account_id = $3::uuid,
+             target_shipper_account_id = NULLIF($3, '')::uuid,
              target_expires_at = CASE WHEN $2 = 'PREFERRED_RIDER' THEN NOW() + INTERVAL '2 minutes' ELSE NULL END,
              updated_at = NOW()
          WHERE job_id::text = $1::text
          RETURNING *`,
-        [
-          String(existingJob.rows[0].job_id),
-          dispatch_mode === "PREFERRED_RIDER" ? "PREFERRED_RIDER" : "BOARD",
-          dispatch_mode === "PREFERRED_RIDER" ? String(target_shipper_account_id) : null,
-        ]
+        [String(existingJob.rows[0].job_id), normalizedMode, targetAccountParam]
       );
       jobRow = upd.rows[0];
     } else {
@@ -2027,7 +2049,7 @@ router.post("/merchant/orders/:order_id/dispatch", async (req, res) => {
            $3, $4, $5, $6,
            $7, $8, $9, $10,
            $11, $12, $13,
-           $14, $15::uuid,
+           $14, NULLIF($15, '')::uuid,
            CASE WHEN $14 = 'PREFERRED_RIDER' THEN NOW() + INTERVAL '2 minutes' ELSE NULL END
          )
          RETURNING *`,
@@ -2045,8 +2067,8 @@ router.post("/merchant/orders/:order_id/dispatch", async (req, res) => {
           collateral,
           netEarning,
           verifyCode,
-          dispatch_mode === "PREFERRED_RIDER" ? "PREFERRED_RIDER" : "BOARD",
-          dispatch_mode === "PREFERRED_RIDER" ? String(target_shipper_account_id) : null,
+          normalizedMode,
+          targetAccountParam,
         ]
       );
       jobRow = ins.rows[0];
@@ -2056,8 +2078,9 @@ router.post("/merchant/orders/:order_id/dispatch", async (req, res) => {
     res.json({
       success: true,
       job: jobRow,
+      packed_photo_url: r2PhotoUrl,
       message:
-        dispatch_mode === "PREFERRED_RIDER"
+        normalizedMode === "PREFERRED_RIDER"
           ? `ส่งคำขอเรียกรถตรงไปยัง "${targetRiderName}" เรียบร้อยแล้ว! (สงวนสิทธิ์รับงาน 2 นาที)`
           : "ส่งออเดอร์ขึ้นกระดานรับงานทั่วไปเรียบร้อยแล้ว!",
     });
@@ -2068,7 +2091,6 @@ router.post("/merchant/orders/:order_id/dispatch", async (req, res) => {
     client.release();
   }
 });
-
 
 router.startDeliveryAutomationWorker = startDeliveryAutomationWorker;
 module.exports = router;
