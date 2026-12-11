@@ -1907,6 +1907,8 @@ router.get("/merchant/riders-availability/:shop_id", async (req, res) => {
     res.status(400).json({ success: false, message: err.message });
   }
 });
+
+
 // ==================== 2. ร้านค้ากด "แพ็คสำเร็จ -> เรียกรถ" (เลือกโพสต์ลง Board ทั่วไป หรือ เรียกตรงรถที่พึงพอใจ) ====================
 router.post("/merchant/orders/:order_id/dispatch", async (req, res) => {
   const { order_id } = req.params;
@@ -2021,12 +2023,12 @@ router.post("/merchant/orders/:order_id/dispatch", async (req, res) => {
     if (existingJob.rowCount > 0) {
       const upd = await client.query(
         `UPDATE shipper_job_board
-         SET status = 'OPEN',
-             dispatch_mode = $2,
-             target_shipper_account_id = NULLIF($3, '')::uuid,
-             target_expires_at = CASE WHEN $2 = 'PREFERRED_RIDER' THEN NOW() + INTERVAL '2 minutes' ELSE NULL END,
-             updated_at = NOW()
-         WHERE job_id::text = $1::text
+    SET status = 'OPEN',
+    dispatch_mode = $2,
+    target_shipper_account_id = NULLIF($3, '')::uuid,
+    target_expires_at = CASE WHEN $2 = 'PREFERRED_RIDER' THEN NOW() + INTERVAL '2 minutes' ELSE NULL END,
+    updated_at = NOW()
+    WHERE job_id::text = $1::text
          RETURNING *`,
         [String(existingJob.rows[0].job_id), normalizedMode, targetAccountParam]
       );
