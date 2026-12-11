@@ -1360,20 +1360,30 @@ function startDeliveryAutomationWorker(pgPool) {
   }, 30000);
 }
 
-
-// ==================== หลังบ้านร้านค้า: สรุปผลงานส่งสำเร็จ, ประสิทธิภาพรถ/ไรเดอร์ และไรเดอร์ประจำร้าน ====================
+// ==================== 1. หลังบ้านร้านค้า: แสดงทั้งรถที่เคยส่งให้ร้าน + รถที่ลงทะเบียนในพื้นที่ใกล้ร้าน ====================
 router.get("/merchant/delivery-dashboard/:shop_id", async (req, res) => {
   const { shop_id } = req.params;
-  const { date_bkk } = req.query || {}; // รูปแบบ YYYY-MM-DD (ถ้าไม่ส่งจะใช้วันนี้เวลาไทย)
+  const { date_bkk } = req.query || {};
   const pool = getPool(req);
 
   try {
+    const shopRes = await pool.query(
+      `SELECT shop_id, shop_name, lat, lng FROM shops WHERE shop_id::text = $1::text LIMIT 1`,
+      [String(shop_id)]
+    );
+    if (shopRes.rowCount === 0) {
+      return res.status(404).json({ success: false, message: "ไม่พบข้อมูลร้านค้า" });
+    }
+    const shop = shopRes.rows[0];
+    const shopLat = Number(shop.lat);
+    const shopLng = Number(shop.lng);
+
     const targetDateSql = date_bkk
       ? `$2::date`
       : `(NOW() AT TIME ZONE 'Asia/Bangkok')::date`;
     const params = date_bkk ? [String(shop_id), String(date_bkk)] : [String(shop_id)];
 
-    // 1. สรุปยอดจัดส่งและสถานะเงินโอนของร้านในวันที่เลือก
+    // 1. สรุปยอดจัดส่งในวันที่เลือก
     const summaryRes = await pool.query(
       `SELECT
          COUNT(*) FILTER (WHERE j.status = 'COMPLETED' AND (j.completed_at AT TIME ZONE 'Asia/Bangkok')::date = ${targetDateSql})::int AS completed_today,
@@ -1399,65 +1409,134 @@ router.get("/merchant/delivery-dashboard/:shop_id", async (req, res) => {
       params
     );
 
-    // 2. รายชื่อรถและไรเดอร์ทั้งหมดที่เคยวิ่งงานให้ร้านนี้ + คะแนนตรงเวลา + ดาวลูกค้า + ดาวร้านค้า + สถานะประจำร้าน
+    // 2. ดึงรายชื่อรถทั้งหมด: ทั้งที่เคยส่งให้ร้านนี้ + ไรเดอร์ที่ลงทะเบียนในระบบ (เพื่อให้กดเลือกเป็นรถพึงพอใจได้ทันที)
     const ridersRes = await pool.query(
-      `SELECT
-         j.assigned_account_id AS shipper_account_id,
-         MAX(j.assigned_shipper_id::text) AS shipper_id,
-         COALESCE(MAX(sp.full_name), 'ไรเดอร์บ้านเรา') AS shipper_name,
-         COALESCE(MAX(sp.phone), '') AS shipper_phone,
-         COALESCE(MAX(sp.shipper_code), '') AS shipper_code,
+      `WITH shop_stats AS (
+         SELECT
+           j.assigned_account_id::text AS account_id_txt,
+           COUNT(*) FILTER (WHERE j.status = 'COMPLETED')::int AS total_shop_deliveries,
+           COUNT(*) FILTER (WHERE j.status = 'COMPLETED' AND (j.completed_at AT TIME ZONE 'Asia/Bangkok')::date = ${targetDateSql})::int AS today_shop_deliveries,
+           COUNT(*) FILTER (WHERE j.status = 'COMPLETED' AND COALESCE(j.delivery_time_diff_minutes, 0) >= 0)::int AS on_time_deliveries,
+           ROUND(AVG(j.delivery_time_diff_minutes) FILTER (WHERE j.status = 'COMPLETED'), 1) AS avg_time_diff_min,
+           ROUND(AVG(j.rating) FILTER (WHERE j.status = 'COMPLETED' AND j.rating IS NOT NULL), 2) AS customer_avg_rating,
+           COUNT(j.rating) FILTER (WHERE j.status = 'COMPLETED' AND j.rating IS NOT NULL)::int AS customer_rating_count,
+           MAX(j.completed_at) AS last_delivered_at
+         FROM shipper_job_board j
+         JOIN shop_orders o ON j.ref_order_id = o.order_id
+         WHERE o.shop_id::text = $1::text
+           AND j.assigned_account_id IS NOT NULL
+         GROUP BY j.assigned_account_id::text
+       ),
+       global_stats AS (
+         SELECT
+           assigned_account_id::text AS account_id_txt,
+           ROUND(AVG(rating) FILTER (WHERE status = 'COMPLETED' AND rating IS NOT NULL), 2) AS global_rating,
+           COUNT(*) FILTER (WHERE status = 'COMPLETED')::int AS global_completed
+         FROM shipper_job_board
+         WHERE assigned_account_id IS NOT NULL
+         GROUP BY assigned_account_id::text
+       )
+       SELECT
+         sp.account_id AS shipper_account_id,
+         sp.shipper_id,
+         COALESCE(sp.full_name, 'ไรเดอร์บ้านเรา') AS shipper_name,
+         COALESCE(sp.phone, '') AS shipper_phone,
+         COALESCE(sp.shipper_code, '') AS shipper_code,
+         COALESCE(to_jsonb(sp)->>'license_plate', to_jsonb(sp)->>'vehicle_plate', '-') AS license_plate,
+         COALESCE(to_jsonb(sp)->>'vehicle_type', 'รถจักรยานยนต์') AS vehicle_type,
          COALESCE(
-           MAX(COALESCE(to_jsonb(sp)->>'license_plate', to_jsonb(sp)->>'vehicle_plate')),
-           '-'
-         ) AS license_plate,
-         COALESCE(MAX(to_jsonb(sp)->>'vehicle_type'), 'รถจักรยานยนต์') AS vehicle_type,
-         COALESCE(
-           MAX(
-             COALESCE(
-               NULLIF(to_jsonb(sp)->>'avatar_url', ''),
-               NULLIF(to_jsonb(sp)->>'face_photo_url', ''),
-               NULLIF(to_jsonb(up)->>'profile_image', ''),
-               NULLIF(to_jsonb(up)->>'avatar_url', '')
-             )
-           ),
+           NULLIF(to_jsonb(sp)->>'avatar_url', ''),
+           NULLIF(to_jsonb(sp)->>'face_photo_url', ''),
+           NULLIF(to_jsonb(up)->>'profile_image', ''),
+           NULLIF(to_jsonb(up)->>'avatar_url', ''),
            ''
          ) AS shipper_avatar,
-         COUNT(*) FILTER (WHERE j.status = 'COMPLETED')::int AS total_shop_deliveries,
-         COUNT(*) FILTER (WHERE j.status = 'COMPLETED' AND (j.completed_at AT TIME ZONE 'Asia/Bangkok')::date = ${targetDateSql})::int AS today_shop_deliveries,
-         COUNT(*) FILTER (WHERE j.status = 'COMPLETED' AND COALESCE(j.delivery_time_diff_minutes, 0) >= 0)::int AS on_time_deliveries,
-         ROUND(AVG(j.delivery_time_diff_minutes) FILTER (WHERE j.status = 'COMPLETED'), 1) AS avg_time_diff_min,
-         ROUND(AVG(j.rating) FILTER (WHERE j.status = 'COMPLETED' AND j.rating IS NOT NULL), 2) AS customer_avg_rating,
-         COUNT(j.rating) FILTER (WHERE j.status = 'COMPLETED' AND j.rating IS NOT NULL)::int AS customer_rating_count,
-         ROUND(AVG(srr.rating), 2) AS shop_avg_rating,
-         MAX(j.completed_at) AS last_delivered_at,
-         COALESCE(MAX(spr.relation_type), 'NONE') AS shop_relation_status
-       FROM shipper_job_board j
-       JOIN shop_orders o ON j.ref_order_id = o.order_id
-       LEFT JOIN shipper_profiles sp ON j.assigned_shipper_id = sp.shipper_id
-       LEFT JOIN user_accounts ua ON j.assigned_account_id = ua.account_id
-       LEFT JOIN user_profiles up ON ua.profile_id = up.profile_id
-       LEFT JOIN shop_rider_reviews srr ON srr.job_id = j.job_id AND srr.shop_id::text = $1::text
+         COALESCE(
+           NULLIF(to_jsonb(sp)->>'current_lat', '')::double precision,
+           NULLIF(to_jsonb(sp)->>'lat', '')::double precision,
+           NULLIF(to_jsonb(sp)->>'registered_lat', '')::double precision,
+           NULLIF(to_jsonb(sp)->>'base_lat', '')::double precision
+         ) AS rider_lat,
+         COALESCE(
+           NULLIF(to_jsonb(sp)->>'current_lng', '')::double precision,
+           NULLIF(to_jsonb(sp)->>'lng', '')::double precision,
+           NULLIF(to_jsonb(sp)->>'registered_lng', '')::double precision,
+           NULLIF(to_jsonb(sp)->>'base_lng', '')::double precision
+         ) AS rider_lng,
+         COALESCE(ss.total_shop_deliveries, 0) AS total_shop_deliveries,
+         COALESCE(ss.today_shop_deliveries, 0) AS today_shop_deliveries,
+         COALESCE(ss.on_time_deliveries, 0) AS on_time_deliveries,
+         ss.avg_time_diff_min,
+         COALESCE(ss.customer_avg_rating, gs.global_rating, 5.00) AS customer_avg_rating,
+         COALESCE(ss.customer_rating_count, 0) AS customer_rating_count,
+         ss.last_delivered_at,
+         (
+           SELECT ROUND(AVG(srr.rating), 2)
+           FROM shop_rider_reviews srr
+           WHERE srr.shop_id::text = $1::text AND srr.shipper_account_id::text = sp.account_id::text
+         ) AS shop_avg_rating,
+         COALESCE(spr.relation_type, 'NONE') AS shop_relation_status
+       FROM shipper_profiles sp
+       LEFT JOIN user_accounts ua ON ua.account_id = sp.account_id
+       LEFT JOIN user_profiles up ON up.profile_id = ua.profile_id
+       LEFT JOIN shop_stats ss ON ss.account_id_txt = sp.account_id::text
+       LEFT JOIN global_stats gs ON gs.account_id_txt = sp.account_id::text
        LEFT JOIN shop_preferred_riders spr
          ON spr.shop_id::text = $1::text
-        AND spr.shipper_account_id = j.assigned_account_id
+        AND spr.shipper_account_id::text = sp.account_id::text
         AND spr.status = 'ACTIVE'
-       WHERE o.shop_id::text = $1::text
-         AND j.assigned_account_id IS NOT NULL
-         AND j.status = 'COMPLETED'
-       GROUP BY j.assigned_account_id
-       ORDER BY
-         CASE WHEN MAX(spr.relation_type) = 'PREFERRED' THEN 0 ELSE 1 END ASC,
-         customer_avg_rating DESC NULLS LAST,
-         total_shop_deliveries DESC`,
+       WHERE sp.account_id IS NOT NULL
+         AND UPPER(COALESCE(to_jsonb(sp)->>'status', 'ACTIVE')) NOT IN ('REJECTED', 'SUSPENDED', 'BANNED')`,
       params
     );
 
-    // 3. รายการออเดอร์ที่ส่งสำเร็จในวันที่เลือก (ดูรายคัน รายบิล และคอมเมนต์ลูกค้า)
+    // กรองเฉพาะรถที่เคยส่งให้ร้าน, รถที่ร้านตั้งพึงพอใจ, หรือรถที่อยู่ในรัศมี 25 กม. จากร้าน
+    const filteredRiders = ridersRes.rows
+      .map((r) => {
+        let distanceKm = null;
+        if (
+          Number.isFinite(shopLat) &&
+          Number.isFinite(shopLng) &&
+          r.rider_lat != null &&
+          r.rider_lng != null &&
+          Number.isFinite(Number(r.rider_lat)) &&
+          Number.isFinite(Number(r.rider_lng))
+        ) {
+          const R = 6371;
+          const dLat = ((Number(r.rider_lat) - shopLat) * Math.PI) / 180;
+          const dLng = ((Number(r.rider_lng) - shopLng) * Math.PI) / 180;
+          const a =
+            Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+            Math.cos((shopLat * Math.PI) / 180) *
+              Math.cos((Number(r.rider_lat) * Math.PI) / 180) *
+              Math.sin(dLng / 2) *
+              Math.sin(dLng / 2);
+          const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+          distanceKm = Number((R * c).toFixed(2));
+        }
+        return { ...r, distance_km: distanceKm };
+      })
+      .filter((r) => {
+        if (r.shop_relation_status === "PREFERRED" || r.shop_relation_status === "BLOCKED") return true;
+        if (r.total_shop_deliveries > 0) return true;
+        if (r.distance_km === null) return true;
+        return r.distance_km <= 25;
+      })
+      .sort((a, b) => {
+        if (a.shop_relation_status === "PREFERRED" && b.shop_relation_status !== "PREFERRED") return -1;
+        if (a.shop_relation_status !== "PREFERRED" && b.shop_relation_status === "PREFERRED") return 1;
+        if (b.total_shop_deliveries !== a.total_shop_deliveries) {
+          return b.total_shop_deliveries - a.total_shop_deliveries;
+        }
+        return (a.distance_km ?? 999) - (b.distance_km ?? 999);
+      });
+
+    // 3. รายการออเดอร์ที่ส่งสำเร็จในวันที่เลือก
     const recentJobsRes = await pool.query(
       `SELECT
          j.job_id,
          j.job_no,
+         j.assigned_account_id AS shipper_account_id,
          o.order_id,
          o.order_no,
          o.subtotal_amount,
@@ -1489,7 +1568,7 @@ router.get("/merchant/delivery-dashboard/:shop_id", async (req, res) => {
         ...summaryRes.rows[0],
         ...financeRes.rows[0],
       },
-      riders: ridersRes.rows,
+      riders: filteredRiders,
       completed_orders: recentJobsRes.rows,
     });
   } catch (err) {
@@ -1657,8 +1736,7 @@ router.get("/shipper/performance-dashboard/:account_id", async (req, res) => {
   }
 });
 
-
-// ==================== 1. ดึงรายชื่อรถ/ไรเดอร์ของร้าน + เช็กสถานะสด (ว่าง/ติดงาน/ไม่ออนไลน์/ปิดรับงาน) + ระยะห่างจากร้าน ====================
+// ==================== 2. เช็กสถานะรถสดตอนร้านกด "แพ็คสำเร็จ -> เรียกรถ" (ดึงทั้งรถพึงพอใจและรถในพื้นที่) ====================
 router.get("/merchant/riders-availability/:shop_id", async (req, res) => {
   const { shop_id } = req.params;
   const pool = getPool(req);
@@ -1675,43 +1753,27 @@ router.get("/merchant/riders-availability/:shop_id", async (req, res) => {
     const shopLat = Number(shop.lat);
     const shopLng = Number(shop.lng);
 
-    // ดึงไรเดอร์ที่ร้านตั้งเป็น "พึงพอใจ (PREFERRED)" และไรเดอร์ทั้งหมดที่เคยวิ่งงานให้ร้านนี้
     const ridersRes = await pool.query(
       `WITH shop_history AS (
          SELECT
-           j.assigned_account_id AS account_id,
-           MAX(j.assigned_shipper_id::text) AS shipper_id,
+           j.assigned_account_id::text AS account_id_txt,
            COUNT(*) FILTER (WHERE j.status = 'COMPLETED')::int AS shop_completed_count,
-           COUNT(*) FILTER (WHERE j.status = 'COMPLETED' AND (j.completed_at AT TIME ZONE 'Asia/Bangkok')::date = (NOW() AT TIME ZONE 'Asia/Bangkok')::date)::int AS shop_completed_today,
            COUNT(*) FILTER (WHERE j.status = 'COMPLETED' AND COALESCE(j.delivery_time_diff_minutes, 0) >= 0)::int AS shop_on_time_count,
-           ROUND(AVG(j.rating) FILTER (WHERE j.status = 'COMPLETED' AND j.rating IS NOT NULL), 2) AS customer_avg_rating,
-           COUNT(j.rating) FILTER (WHERE j.status = 'COMPLETED' AND j.rating IS NOT NULL)::int AS customer_rating_count
+           ROUND(AVG(j.rating) FILTER (WHERE j.status = 'COMPLETED' AND j.rating IS NOT NULL), 2) AS customer_avg_rating
          FROM shipper_job_board j
          JOIN shop_orders o ON j.ref_order_id = o.order_id
          WHERE o.shop_id::text = $1::text
            AND j.assigned_account_id IS NOT NULL
-         GROUP BY j.assigned_account_id
-       ),
-       all_candidates AS (
-         SELECT
-           COALESCE(spr.shipper_account_id, sh.account_id) AS account_id,
-           COALESCE(spr.shipper_id::text, sh.shipper_id) AS shipper_id,
-           COALESCE(spr.relation_type, 'NONE') AS relation_type,
-           spr.note AS preference_note,
-           COALESCE(sh.shop_completed_count, 0) AS shop_completed_count,
-           COALESCE(sh.shop_completed_today, 0) AS shop_completed_today,
-           COALESCE(sh.shop_on_time_count, 0) AS shop_on_time_count,
-           sh.customer_avg_rating,
-           COALESCE(sh.customer_rating_count, 0) AS customer_rating_count
-         FROM shop_history sh
-         FULL OUTER JOIN shop_preferred_riders spr
-           ON spr.shop_id::text = $1::text
-          AND spr.shipper_account_id = sh.account_id
-          AND spr.status = 'ACTIVE'
-         WHERE COALESCE(spr.relation_type, 'NONE') <> 'BLOCKED'
+         GROUP BY j.assigned_account_id::text
        )
        SELECT
-         c.*,
+         sp.account_id,
+         sp.shipper_id,
+         COALESCE(spr.relation_type, 'NONE') AS relation_type,
+         spr.note AS preference_note,
+         COALESCE(sh.shop_completed_count, 0) AS shop_completed_count,
+         COALESCE(sh.shop_on_time_count, 0) AS shop_on_time_count,
+         sh.customer_avg_rating,
          COALESCE(sp.full_name, 'ไรเดอร์บ้านเรา') AS shipper_name,
          COALESCE(sp.phone, '') AS shipper_phone,
          COALESCE(sp.shipper_code, '') AS shipper_code,
@@ -1727,14 +1789,14 @@ router.get("/merchant/riders-availability/:shop_id", async (req, res) => {
          COALESCE(to_jsonb(sp)->>'status', 'ACTIVE') AS profile_status,
          to_jsonb(sp)->>'is_online' AS is_online_raw,
          COALESCE(
-           (SELECT g.lat FROM shipper_job_gps_logs g WHERE g.account_id = c.account_id ORDER BY g.recorded_at DESC LIMIT 1),
+           (SELECT g.lat FROM shipper_job_gps_logs g WHERE g.account_id::text = sp.account_id::text ORDER BY g.recorded_at DESC LIMIT 1),
            NULLIF(to_jsonb(sp)->>'current_lat', '')::double precision,
            NULLIF(to_jsonb(sp)->>'lat', '')::double precision,
            NULLIF(to_jsonb(sp)->>'registered_lat', '')::double precision,
            NULLIF(to_jsonb(sp)->>'base_lat', '')::double precision
          ) AS rider_lat,
          COALESCE(
-           (SELECT g.lng FROM shipper_job_gps_logs g WHERE g.account_id = c.account_id ORDER BY g.recorded_at DESC LIMIT 1),
+           (SELECT g.lng FROM shipper_job_gps_logs g WHERE g.account_id::text = sp.account_id::text ORDER BY g.recorded_at DESC LIMIT 1),
            NULLIF(to_jsonb(sp)->>'current_lng', '')::double precision,
            NULLIF(to_jsonb(sp)->>'lng', '')::double precision,
            NULLIF(to_jsonb(sp)->>'registered_lng', '')::double precision,
@@ -1742,82 +1804,106 @@ router.get("/merchant/riders-availability/:shop_id", async (req, res) => {
          ) AS rider_lng,
          (
            SELECT jb.job_no FROM shipper_job_board jb
-           WHERE jb.assigned_account_id = c.account_id
+           WHERE jb.assigned_account_id::text = sp.account_id::text
              AND jb.status IN ('ACCEPTED', 'MERCHANT_HANDED_OVER', 'PICKED_UP', 'DELIVERED_PENDING_CONFIRM')
            LIMIT 1
-         ) AS active_busy_job_no,
-         (
-           SELECT ROUND(AVG(srr.rating), 2)
-           FROM shop_rider_reviews srr
-           WHERE srr.shop_id::text = $1::text AND srr.shipper_account_id = c.account_id
-         ) AS shop_avg_rating
-       FROM all_candidates c
-       LEFT JOIN shipper_profiles sp ON sp.account_id = c.account_id
-       LEFT JOIN user_accounts ua ON ua.account_id = c.account_id
-       LEFT JOIN user_profiles up ON up.profile_id = ua.profile_id`,
+         ) AS active_busy_job_no
+       FROM shipper_profiles sp
+       LEFT JOIN user_accounts ua ON ua.account_id = sp.account_id
+       LEFT JOIN user_profiles up ON up.profile_id = ua.profile_id
+       LEFT JOIN shop_history sh ON sh.account_id_txt = sp.account_id::text
+       LEFT JOIN shop_preferred_riders spr
+         ON spr.shop_id::text = $1::text
+        AND spr.shipper_account_id::text = sp.account_id::text
+        AND spr.status = 'ACTIVE'
+       WHERE sp.account_id IS NOT NULL
+         AND COALESCE(spr.relation_type, 'NONE') <> 'BLOCKED'`,
       [String(shop_id)]
     );
 
-    const formatted = ridersRes.rows.map((r) => {
-      // คำนวณระยะห่างจากร้าน (กม.)
-      let distanceKm = null;
-      if (
-        Number.isFinite(shopLat) &&
-        Number.isFinite(shopLng) &&
-        r.rider_lat != null &&
-        r.rider_lng != null &&
-        Number.isFinite(Number(r.rider_lat)) &&
-        Number.isFinite(Number(r.rider_lng))
-      ) {
-        const R = 6371;
-        const dLat = ((Number(r.rider_lat) - shopLat) * Math.PI) / 180;
-        const dLng = ((Number(r.rider_lng) - shopLng) * Math.PI) / 180;
-        const a =
-          Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-          Math.cos((shopLat * Math.PI) / 180) *
-            Math.cos((Number(r.rider_lat) * Math.PI) / 180) *
-            Math.sin(dLng / 2) *
-            Math.sin(dLng / 2);
-        const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-        distanceKm = Number((R * c).toFixed(2));
-      }
+    const formatted = ridersRes.rows
+      .map((r) => {
+        let distanceKm = null;
+        if (
+          Number.isFinite(shopLat) &&
+          Number.isFinite(shopLng) &&
+          r.rider_lat != null &&
+          r.rider_lng != null &&
+          Number.isFinite(Number(r.rider_lat)) &&
+          Number.isFinite(Number(r.rider_lng))
+        ) {
+          const R = 6371;
+          const dLat = ((Number(r.rider_lat) - shopLat) * Math.PI) / 180;
+          const dLng = ((Number(r.rider_lng) - shopLng) * Math.PI) / 180;
+          const a =
+            Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+            Math.cos((shopLat * Math.PI) / 180) *
+              Math.cos((Number(r.rider_lat) * Math.PI) / 180) *
+              Math.sin(dLng / 2) *
+              Math.sin(dLng / 2);
+          const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+          distanceKm = Number((R * c).toFixed(2));
+        }
 
-      // ตรวจสอบสถานะความพร้อมรับงานจริง
-      const profStatus = String(r.profile_status || "ACTIVE").toUpperCase();
-      const onlineFlag = String(r.is_online_raw ?? "true").toLowerCase();
+        const profStatus = String(r.profile_status || "ACTIVE").toUpperCase();
+        const onlineFlag = String(r.is_online_raw ?? "true").toLowerCase();
 
-      let availabilityStatus = "AVAILABLE"; // ว่างพร้อมรับงาน
-      let availabilityLabel = "ว่าง • พร้อมรับงาน";
-      let canCallDirect = true;
+        let availabilityStatus = "AVAILABLE";
+        let availabilityLabel = "ว่าง • พร้อมรับงาน";
+        let canCallDirect = true;
 
-      if (["SUSPENDED", "INACTIVE", "EXPIRED", "REJECTED", "CLOSED"].includes(profStatus)) {
-        availabilityStatus = "CLOSED";
-        availabilityLabel = "ปิดการรับงาน / พักสิทธิ์";
-        canCallDirect = false;
-      } else if (onlineFlag === "false" || onlineFlag === "0") {
-        availabilityStatus = "OFFLINE";
-        availabilityLabel = "ไม่ออนไลน์ (ปิดรับงานชั่วคราว)";
-        canCallDirect = false;
-      } else if (r.active_busy_job_no) {
-        availabilityStatus = "BUSY";
-        availabilityLabel = `ติดงานจัดส่งอยู่ (#${r.active_busy_job_no})`;
-        canCallDirect = false;
-      }
+        if (["SUSPENDED", "INACTIVE", "EXPIRED", "REJECTED", "CLOSED"].includes(profStatus)) {
+          availabilityStatus = "CLOSED";
+          availabilityLabel = "ปิดการรับงาน / พักสิทธิ์";
+          canCallDirect = false;
+        } else if (onlineFlag === "false" || onlineFlag === "0") {
+          availabilityStatus = "OFFLINE";
+          availabilityLabel = "ไม่ออนไลน์ (ปิดรับงานชั่วคราว)";
+          canCallDirect = false;
+        } else if (r.active_busy_job_no) {
+          availabilityStatus = "BUSY";
+          availabilityLabel = `ติดงานจัดส่งอยู่ (#${r.active_busy_job_no})`;
+          canCallDirect = false;
+        }
 
-      const onTimePercent =
-        r.shop_completed_count > 0
-          ? Math.round((r.shop_on_time_count / r.shop_completed_count) * 100)
-          : 100;
+        const onTimePercent =
+          r.shop_completed_count > 0
+            ? Math.round((r.shop_on_time_count / r.shop_completed_count) * 100)
+            : 100;
 
-      return {
-        ...r,
-        distance_km: distanceKm,
-        availability_status: availabilityStatus,
-        availability_label: availabilityLabel,
-        can_call_direct: canCallDirect,
-        on_time_percent: onTimePercent,
-      };
+        return {
+          ...r,
+          distance_km: distanceKm,
+          availability_status: availabilityStatus,
+          availability_label: availabilityLabel,
+          can_call_direct: canCallDirect,
+          on_time_percent: onTimePercent,
+        };
+      })
+      .filter((r) => {
+        if (r.relation_type === "PREFERRED" || r.shop_completed_count > 0) return true;
+        if (r.distance_km === null) return true;
+        return r.distance_km <= 25;
+      });
+
+    formatted.sort((a, b) => {
+      if (a.relation_type === "PREFERRED" && b.relation_type !== "PREFERRED") return -1;
+      if (a.relation_type !== "PREFERRED" && b.relation_type === "PREFERRED") return 1;
+      if (a.can_call_direct && !b.can_call_direct) return -1;
+      if (!a.can_call_direct && b.can_call_direct) return 1;
+      if (a.distance_km != null && b.distance_km != null) return a.distance_km - b.distance_km;
+      return b.shop_completed_count - a.shop_completed_count;
     });
+
+    res.json({
+      success: true,
+      shop,
+      riders: formatted,
+    });
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
 
     // เรียงลำดับ: รถที่พึงพอใจขึ้นก่อน -> รถที่ว่างพร้อมรับงาน -> ระยะห่างใกล้ร้านที่สุด
     formatted.sort((a, b) => {
