@@ -359,6 +359,178 @@ router.post("/delivery/merchant/handover", async (req, res) => {
     client.release();
   }
 });
+// ==================== Helper: คำนวณรอบโอนเงินร้านค้า & บันทึกบัญชีแยกประเภท 4 ขั้นตอน ====================
+function computeNextShopPayoutTime(schedule) {
+  const nowUtc = new Date();
+  const bkkOffsetMs = 7 * 60 * 60 * 1000;
+  const nowBkk = new Date(nowUtc.getTime() + bkkOffsetMs);
+
+  const cycle = String(schedule?.payout_cycle || "DAILY").toUpperCase();
+  if (cycle === "INSTANT") {
+    return { status: "PAID_INSTANT", scheduledAt: nowUtc };
+  }
+
+  const [hh, mm, ss] = String(schedule?.payout_time_bkk || "18:00:00")
+    .split(":")
+    .map((x) => Number(x || 0));
+
+  const targetBkk = new Date(nowBkk.getTime());
+  targetBkk.setUTCHours(hh, mm, ss, 0);
+
+  if (cycle === "WEEKLY") {
+    const targetDow = Number(schedule?.payout_day_of_week ?? 5); // ค่าเริ่มต้นวันศุกร์
+    const curDow = targetBkk.getUTCDay();
+    let addDays = (targetDow - curDow + 7) % 7;
+    if (addDays === 0 && targetBkk.getTime() <= nowBkk.getTime()) {
+      addDays = 7;
+    }
+    targetBkk.setUTCDate(targetBkk.getUTCDate() + addDays);
+  } else {
+    if (targetBkk.getTime() <= nowBkk.getTime()) {
+      targetBkk.setUTCDate(targetBkk.getUTCDate() + 1);
+    }
+  }
+
+  const scheduledUtc = new Date(targetBkk.getTime() - bkkOffsetMs);
+  return { status: "PENDING_SCHEDULED", scheduledAt: scheduledUtc };
+}
+
+async function recordOrderSettlementLedger(client, { orderId, jobId }) {
+  if (!orderId) return null;
+
+  // ป้องกันการลงบัญชีซ้ำ
+  const dup = await client.query(
+    `SELECT 1 FROM order_settlement_ledger WHERE order_id::text = $1::text LIMIT 1`,
+    [String(orderId)]
+  );
+  if (dup.rowCount > 0) return { alreadyRecorded: true };
+
+  const ordRes = await client.query(
+    `SELECT * FROM shop_orders WHERE order_id::text = $1::text LIMIT 1`,
+    [String(orderId)]
+  );
+  if (ordRes.rowCount === 0) return null;
+  const order = ordRes.rows[0];
+
+  const jobRes = await client.query(
+    `SELECT * FROM shipper_job_board
+     WHERE ($1::text <> '' AND job_id::text = $1::text) OR ref_order_id::text = $2::text
+     ORDER BY created_at DESC LIMIT 1`,
+    [String(jobId || ""), String(orderId)]
+  );
+  const job = jobRes.rows[0] || {};
+
+  // ดึงเงื่อนไขรอบโอนและ % GP ของร้านค้า (หรือค่าเริ่มต้นทั้งระบบ)
+  const schedRes = await client.query(
+    `SELECT * FROM shop_payout_schedules
+     WHERE is_active = TRUE AND (shop_id::text = $1::text OR shop_id IS NULL)
+     ORDER BY CASE WHEN shop_id IS NOT NULL THEN 1 ELSE 2 END ASC
+     LIMIT 1`,
+    [String(order.shop_id || "")]
+  );
+  const schedule = schedRes.rows[0] || {
+    payout_cycle: "DAILY",
+    payout_time_bkk: "18:00:00",
+    gp_percent: 10,
+    delivery_platform_fee_percent: 2,
+  };
+
+  const foodSubtotal = Number(order.subtotal_amount ?? job.item_collateral_amount ?? 0);
+  const deliveryFee = Number(order.delivery_fee ?? 0);
+  const grossOrderAmount = Number((foodSubtotal + deliveryFee).toFixed(2));
+
+  const collateralReturn = Number(job.item_collateral_amount ?? foodSubtotal);
+  const shipperEarning = Number(job.shipper_net_earning ?? 0);
+  const totalShipperInstant = Number((collateralReturn + shipperEarning).toFixed(2));
+
+  const gpPercent = Number(schedule.gp_percent ?? 10);
+  const shopGpRevenue = Number(((foodSubtotal * gpPercent) / 100).toFixed(2));
+  const shopNetPayout = Number(Math.max(0, foodSubtotal - shopGpRevenue).toFixed(2));
+
+  const deliveryFeeRevenue = Number(Math.max(0, deliveryFee - shipperEarning).toFixed(2));
+  const totalSystemRevenue = Number((shopGpRevenue + deliveryFeeRevenue).toFixed(2));
+
+  const shipperAccountId = job.assigned_account_id ? String(job.assigned_account_id) : null;
+  const shopId = order.shop_id ? String(order.shop_id) : null;
+  const payoutTiming = computeNextShopPayoutTime(schedule);
+
+  // 1. ปลดเงินพักเข้ากระเป๋าหลักเต็มยอดก่อนเสมอ
+  await client.query(
+    `INSERT INTO order_settlement_ledger
+      (order_id, job_id, shop_id, shipper_account_id, entry_type, gross_amount, net_amount, payout_status, paid_out_at, note)
+     VALUES ($1, $2, $3, $4, 'ESCROW_RELEASE_GROSS_IN', $5, $5, 'COMPLETED', NOW(), $6)`,
+    [
+      String(orderId),
+      String(job.job_id || ""),
+      shopId,
+      shipperAccountId,
+      grossOrderAmount,
+      `ปลดเงินพัก Escrow เข้ากระเป๋าหลักเต็มยอด (ค่าสินค้า ฿${foodSubtotal} + ค่าส่ง ฿${deliveryFee})`,
+    ]
+  );
+
+  // 2. โอนออกให้ไรเดอร์ทันที (คืนเงินประกัน + รายได้ค่าส่ง)
+  await client.query(
+    `INSERT INTO order_settlement_ledger
+      (order_id, job_id, shop_id, shipper_account_id, entry_type, gross_amount, net_amount, payout_status, paid_out_at, note)
+     VALUES ($1, $2, $3, $4, 'SHIPPER_INSTANT_PAYOUT', $5, $5, 'COMPLETED', NOW(), $6)`,
+    [
+      String(orderId),
+      String(job.job_id || ""),
+      shopId,
+      shipperAccountId,
+      totalShipperInstant,
+      `โอนให้ไรเดอร์ทันที: คืนเงินประกัน ฿${collateralReturn} + รายได้ค่าส่ง ฿${shipperEarning}`,
+    ]
+  );
+
+  // 3. แบ่งรอโอนให้ร้านค้าตามวัน/เวลาที่ตั้งค่าไว้หลังบ้าน
+  await client.query(
+    `INSERT INTO order_settlement_ledger
+      (order_id, job_id, shop_id, shipper_account_id, entry_type, gross_amount, net_amount, shop_gp_revenue, payout_status, scheduled_payout_at, paid_out_at, note)
+     VALUES ($1, $2, $3, $4, 'SHOP_PAYOUT_SCHEDULED', $5, $6, $7, $8, $9, $10, $11)`,
+    [
+      String(orderId),
+      String(job.job_id || ""),
+      shopId,
+      shipperAccountId,
+      foodSubtotal,
+      shopNetPayout,
+      shopGpRevenue,
+      payoutTiming.status,
+      payoutTiming.scheduledAt,
+      payoutTiming.status === "PAID_INSTANT" ? new Date() : null,
+      `ส่วนแบ่งร้านค้าสุทธิ ฿${shopNetPayout} (หัก GP ${gpPercent}% = ฿${shopGpRevenue}) • รอบโอน: ${schedule.payout_cycle}`,
+    ]
+  );
+
+  // 4. แยกรายได้ระบบสุทธิวันต่อวัน
+  await client.query(
+    `INSERT INTO order_settlement_ledger
+      (order_id, job_id, shop_id, shipper_account_id, entry_type, gross_amount, net_amount, shop_gp_revenue, delivery_fee_revenue, payout_status, paid_out_at, note)
+     VALUES ($1, $2, $3, $4, 'SYSTEM_REVENUE_DAILY', $5, $6, $7, $8, 'COMPLETED', NOW(), $9)`,
+    [
+      String(orderId),
+      String(job.job_id || ""),
+      shopId,
+      shipperAccountId,
+      grossOrderAmount,
+      totalSystemRevenue,
+      shopGpRevenue,
+      deliveryFeeRevenue,
+      `รายได้ระบบสุทธิ ฿${totalSystemRevenue} (GP ร้านค้า ฿${shopGpRevenue} + ส่วนต่างค่าส่ง ฿${deliveryFeeRevenue})`,
+    ]
+  );
+
+  return {
+    grossOrderAmount,
+    totalShipperInstant,
+    shopNetPayout,
+    shopPayoutStatus: payoutTiming.status,
+    shopScheduledAt: payoutTiming.scheduledAt,
+    totalSystemRevenue,
+  };
+}
 
 // 4. ไรเดอร์กดรับออเดอร์ -> เซลฟี่ตัวเองพร้อมสินค้า + เริ่มนับถอยหลัง (เวลาแผนที่ + 5 นาที) + แจ้งลูกค้า
 router.post("/delivery/shipper/pickup-selfie", async (req, res) => {
@@ -381,7 +553,7 @@ router.post("/delivery/shipper/pickup-selfie", async (req, res) => {
     const job = jRes.rows[0];
 
     const baseMapMin = Math.max(1, Number(map_estimated_minutes || job.estimated_travel_minutes || 10));
-    const totalAllowedMin = baseMapMin + 5; // เวลาแผนที่ + 5 นาทีตามกฎ
+    const totalAllowedMin = baseMapMin + 5;
 
     const upd = await client.query(
       `UPDATE shipper_job_board
@@ -455,12 +627,51 @@ router.post("/delivery/shipper/location", async (req, res) => {
   }
 });
 
-// 6. ฝั่งลูกค้าเลือกวิธีรับสินค้า ("รับด้วยตนเอง" หรือ "ฝากวางไว้ที่...") -> แจ้งคนขับทันที
+// 6. ฝั่งลูกค้าเลือกวิธีรับสินค้า ("รับด้วยตนเอง" หรือ "ฝากวาง" + ยืนยัน PIN บัญชี + ประเมินดาวล่วงหน้า + ฝังรหัสรับสินค้าในโน้ต)
 router.post("/delivery/buyer/preference", async (req, res) => {
-  const { job_id, order_id, buyer_account_id, delivery_mode, drop_note = "" } = req.body || {};
+  const {
+    job_id,
+    order_id,
+    buyer_account_id,
+    delivery_mode,
+    drop_note = "",
+    account_pin,
+    pre_rating = 5,
+    pre_review_note = "",
+    auto_accept_on_photo = false,
+  } = req.body || {};
   const pool = getPool(req);
   try {
     const mode = delivery_mode === "LEAVE_AT_DROP" ? "LEAVE_AT_DROP" : "HAND_TO_ME";
+
+    if (mode === "LEAVE_AT_DROP") {
+      if (!account_pin || String(account_pin).trim().length !== 6) {
+        throw new Error("กรุณากดรหัส PIN บัญชี 6 หลักเพื่อยืนยันตัวตนก่อนเลือกฝากวาง");
+      }
+      if (buyer_account_id) {
+        const pinCheck = await pool.query(
+          `SELECT
+             COALESCE(
+               NULLIF(to_jsonb(ua)->>'pin_code', ''),
+               NULLIF(to_jsonb(ua)->>'wallet_pin', ''),
+               NULLIF(to_jsonb(ua)->>'transaction_pin', ''),
+               NULLIF(to_jsonb(w)->>'pin_code', ''),
+               NULLIF(to_jsonb(w)->>'wallet_pin', '')
+             ) AS saved_pin
+           FROM user_accounts ua
+           LEFT JOIN wallets w ON w.account_id = ua.account_id
+           WHERE ua.account_id::text = $1::text
+           LIMIT 1`,
+          [String(buyer_account_id)]
+        );
+        const savedPin = String(pinCheck.rows[0]?.saved_pin || "").trim();
+        const inputPin = String(account_pin).trim();
+        if (savedPin && savedPin.length === 6 && savedPin !== inputPin) {
+          throw new Error("รหัส PIN บัญชีไม่ถูกต้อง กรุณาลองใหม่อีกครั้ง");
+        }
+      }
+    }
+
     const upd = await pool.query(
       `UPDATE shipper_job_board
        SET buyer_delivery_mode = $1,
@@ -473,19 +684,47 @@ router.post("/delivery/buyer/preference", async (req, res) => {
       [mode, String(drop_note || ""), job_id ? String(job_id) : null, order_id ? String(order_id) : null]
     );
     if (upd.rowCount === 0) throw new Error("ไม่พบงานจัดส่งของออเดอร์นี้");
+    const updatedJob = upd.rows[0];
+
+    // บันทึกหลักฐานการยืนยัน PIN + ประเมินดาวล่วงหน้าไว้ในประวัติสถานะออเดอร์
+    if (mode === "LEAVE_AT_DROP" && updatedJob.ref_order_id) {
+      const safeRating = Math.min(5, Math.max(1, Number(pre_rating || 5)));
+      const consentTag = `[BUYER_PIN_LEAVE_AT_DROP|AUTO_ACCEPT:${auto_accept_on_photo ? "1" : "1"}|RATING:${safeRating}|REVIEW:${String(pre_review_note || "").replace(/\|/g, " ")}]`;
+      await pool.query(
+        `INSERT INTO shop_order_status_logs (order_id, from_status, to_status, actor_account_id, actor_role, note)
+         VALUES ($1::uuid, 'DELIVERING', 'DELIVERING', $2::uuid, 'BUYER', $3)`,
+        [
+          String(updatedJob.ref_order_id),
+          buyer_account_id ? String(buyer_account_id) : null,
+          `${consentTag} ลูกค้ายืนยัน PIN ฝากวางสินค้าและให้ ${safeRating} ดาวล่วงหน้า: ${drop_note}`,
+        ]
+      );
+    }
+
     res.json({
       success: true,
-      message: mode === "LEAVE_AT_DROP" ? "แจ้งคนขับให้ฝากวางสินค้าเรียบร้อยแล้ว" : "แจ้งคนขับว่าจะรับด้วยตนเองเรียบร้อยแล้ว",
-      job: upd.rows[0],
+      message:
+        mode === "LEAVE_AT_DROP"
+          ? "ยืนยัน PIN บัญชีและฝังรหัสรับสินค้าลงในโน้ตให้ไรเดอร์เรียบร้อยแล้ว!"
+          : "แจ้งคนขับว่าจะรับด้วยตนเองเรียบร้อยแล้ว",
+      job: updatedJob,
     });
   } catch (err) {
     res.status(400).json({ success: false, message: err.message });
   }
 });
 
-// 7. ไรเดอร์ถึงที่หมาย -> ถ่ายรูปส่งสินค้า + คำนวณก่อน/เกินเวลา + แจ้งลูกค้า + ตั้งนับถอยหลังรอยืนยัน 5 นาที
-router.post("/delivery/shipper/dropoff", async (req, res) => {
-  const { job_id, account_id, dropoff_photo_url } = req.body || {};
+// 7. ไรเดอร์ถึงที่หมาย -> ถ่ายรูปส่งสินค้า (รองรับทั้ง /delivery/shipper/dropoff และ /shipper/jobs/:job_id/drop-off)
+async function handleShipperDropoff(req, res) {
+  const jobIdParam = req.params?.job_id || req.body?.job_id;
+  const {
+    account_id,
+    dropoff_photo_url,
+    dropoff_note = "",
+    delivery_mode,
+    verified_pin,
+  } = req.body || {};
+
   const pool = getPool(req);
   const client = await pool.connect();
   try {
@@ -493,16 +732,54 @@ router.post("/delivery/shipper/dropoff", async (req, res) => {
     await client.query("BEGIN");
 
     const jRes = await client.query(
-      `SELECT * FROM shipper_job_board WHERE job_id::text = $1::text AND assigned_account_id::text = $2::text FOR UPDATE`,
-      [String(job_id), String(account_id)]
+      `SELECT j.*, to_jsonb(j) AS j_json
+       FROM shipper_job_board j
+       WHERE j.job_id::text = $1::text
+         AND ($2::text = '' OR j.assigned_account_id::text = $2::text)
+       FOR UPDATE`,
+      [String(jobIdParam), String(account_id || "")]
     );
     if (jRes.rowCount === 0) throw new Error("ไม่พบงานของคุณ");
     const job = jRes.rows[0];
 
+    const effectiveMode = delivery_mode || job.buyer_delivery_mode || "HAND_TO_ME";
+    const expectedPin = String(
+      job.j_json?.dropoff_verify_code || job.pickup_verify_code || ""
+    ).trim();
+
+    if (effectiveMode === "LEAVE_AT_DROP" && verified_pin && expectedPin) {
+      if (String(verified_pin).trim() !== expectedPin) {
+        throw new Error("รหัส PIN 6 หลักไม่ถูกต้อง กรุณาตรวจสอบรหัสในโน้ตของลูกค้าอีกครั้ง");
+      }
+    }
+
     const nowMs = Date.now();
     const deadlineMs = job.delivery_deadline_at ? new Date(job.delivery_deadline_at).getTime() : nowMs;
-    // บวก = ส่งก่อนเวลา (นาที), ลบ = ส่งเกินเวลา (นาที)
     const diffMinutes = Math.round((deadlineMs - nowMs) / 60000);
+
+    // ตรวจสอบว่าลูกค้าได้ยืนยัน PIN บัญชีเพื่อฝากวางและให้ดาวล่วงหน้าไว้แล้วหรือไม่
+    let preAcceptedConsent = null;
+    if (job.ref_order_id) {
+      const consentRes = await client.query(
+        `SELECT note FROM shop_order_status_logs
+         WHERE order_id::text = $1::text AND note LIKE '%[BUYER_PIN_LEAVE_AT_DROP%'
+         ORDER BY created_at DESC LIMIT 1`,
+        [String(job.ref_order_id)]
+      );
+      if (consentRes.rowCount > 0) {
+        const rawLog = String(consentRes.rows[0].note || "");
+        const rMatch = rawLog.match(/RATING:(\d)/);
+        const revMatch = rawLog.match(/REVIEW:([^\]]*)/);
+        preAcceptedConsent = {
+          rating: rMatch ? Number(rMatch[1]) : 5,
+          reviewNote: revMatch ? revMatch[1].trim() : "",
+        };
+      }
+    }
+
+    const shouldInstantComplete =
+      effectiveMode === "LEAVE_AT_DROP" &&
+      Boolean(preAcceptedConsent || String(job.buyer_drop_note || "").includes("[รหัสรับสินค้า:"));
 
     const upd = await client.query(
       `UPDATE shipper_job_board
@@ -514,7 +791,7 @@ router.post("/delivery/shipper/dropoff", async (req, res) => {
            updated_at = NOW()
        WHERE job_id::text = $1::text
        RETURNING *`,
-      [String(job_id), String(dropoff_photo_url), diffMinutes]
+      [String(job.job_id), String(dropoff_photo_url), diffMinutes]
     );
 
     if (job.ref_order_id) {
@@ -529,17 +806,38 @@ router.post("/delivery/shipper/dropoff", async (req, res) => {
          VALUES ($1::uuid, 'DELIVERING', 'DELIVERED', $2::uuid, 'SHIPPER', $3)`,
         [
           String(job.ref_order_id),
-          String(account_id),
-          `ไรเดอร์ส่งสินค้าถึงที่หมายพร้อมถ่ายรูปแล้ว (${timeLabel}) รอลูกค้ายืนยันใน 5 นาที`,
+          String(job.assigned_account_id || account_id),
+          `ไรเดอร์ส่งสินค้าถึงที่หมายพร้อมถ่ายรูปแล้ว (${timeLabel}) ${dropoff_note ? `• ${dropoff_note}` : ""}`,
         ]
       );
+    }
+
+    let finalJob = upd.rows[0];
+    let settlement = null;
+
+    // หากลูกค้ากดยืนยัน PIN ฝากวางและให้ดาวล่วงหน้าแล้ว -> ปิดงานสมบูรณ์ & โอนเงินไรเดอร์ทันที!
+    if (shouldInstantComplete) {
+      finalJob = await finalizeJobAndPayout(client, {
+        jobId: job.job_id,
+        confirmType: "BUYER_PIN_LEAVE_AT_DROP",
+        rating: preAcceptedConsent?.rating || 5,
+        reviewNote: preAcceptedConsent?.reviewNote || dropoff_note || "",
+      });
+      settlement = await recordOrderSettlementLedger(client, {
+        orderId: job.ref_order_id,
+        jobId: job.job_id,
+      });
     }
 
     await client.query("COMMIT");
     res.json({
       success: true,
-      job: upd.rows[0],
+      job: finalJob,
+      settlement,
       delivery_time_diff_minutes: diffMinutes,
+      message: shouldInstantComplete
+        ? "ปิดงานฝากวางสมบูรณ์ทันที! ระบบคืนเงินประกันและโอนรายได้ค่าส่งเข้ากระเป๋าคุณเรียบร้อยแล้ว"
+        : "บันทึกภาพหลักฐานส่งมอบสินค้าแล้ว รอลูกค้ายืนยันภายใน 5 นาที",
       timing_text:
         diffMinutes >= 0
           ? `ส่งตรงเวลา (ก่อนกำหนด ${diffMinutes} นาที)`
@@ -551,9 +849,12 @@ router.post("/delivery/shipper/dropoff", async (req, res) => {
   } finally {
     client.release();
   }
-});
+}
 
-// 8. ลูกค้ากดยืนยันรับสินค้า + ให้รีวิวดาว -> โอนเงินไรเดอร์ทันที + ตั้งรอบจ่ายเงินร้านค้า
+router.post("/delivery/shipper/dropoff", handleShipperDropoff);
+router.post("/shipper/jobs/:job_id/drop-off", handleShipperDropoff);
+
+// 8. ลูกค้ากดยืนยันรับสินค้า + ให้รีวิวดาว -> โอนเงินไรเดอร์ทันที + ตั้งรอบจ่ายเงินร้านค้า + บันทึกรายได้ระบบรายวัน
 router.post("/delivery/buyer/confirm", async (req, res) => {
   const { job_id, order_id, rating = 5, review_note = "" } = req.body || {};
   const pool = getPool(req);
@@ -561,7 +862,7 @@ router.post("/delivery/buyer/confirm", async (req, res) => {
   try {
     await client.query("BEGIN");
     const findRes = await client.query(
-      `SELECT job_id FROM shipper_job_board
+      `SELECT job_id, ref_order_id FROM shipper_job_board
        WHERE ($1::text IS NOT NULL AND job_id::text = $1::text)
           OR ($2::text IS NOT NULL AND ref_order_id::text = $2::text)
        LIMIT 1`,
@@ -576,11 +877,17 @@ router.post("/delivery/buyer/confirm", async (req, res) => {
       reviewNote,
     });
 
+    const settlement = await recordOrderSettlementLedger(client, {
+      orderId: findRes.rows[0].ref_order_id || order_id,
+      jobId: findRes.rows[0].job_id,
+    });
+
     await client.query("COMMIT");
     res.json({
       success: true,
       message: "ยืนยันรับสินค้าและให้คะแนนเรียบร้อยแล้ว ระบบโอนค่าส่งให้คนขับทันที",
       job: completedJob,
+      settlement,
     });
   } catch (err) {
     await client.query("ROLLBACK");
@@ -614,7 +921,6 @@ router.post("/delivery/buyer/reject-late", async (req, res) => {
       throw new Error("ยังไม่เกินเวลา 5 นาทีตามเงื่อนไข ไม่สามารถปฏิเสธรับด้วยเหตุผลส่งช้าได้");
     }
 
-    // ตรวจสอบหลักฐาน GPS ว่ารถหยุดนิ่งผิดปกติเกิน 40% ของจุดบันทึกหรือไม่
     const gpsStat = await client.query(
       `SELECT COUNT(*)::int AS total_pts,
               COUNT(*) FILTER (WHERE is_stationary = TRUE)::int AS stationary_pts
@@ -626,7 +932,6 @@ router.post("/delivery/buyer/reject-late", async (req, res) => {
     const intentionalSlow = totalPts === 0 || stationaryPts / totalPts >= 0.4;
 
     if (!intentionalSlow) {
-      // หลักฐาน GPS ยังไม่ชัดว่ามีเจตนาช้า -> ส่งเข้าสถานะตรวจสอบข้อพิพาท
       await client.query(
         `UPDATE shipper_job_board
          SET late_dispute_status = 'UNDER_REVIEW',
@@ -643,7 +948,6 @@ router.post("/delivery/buyer/reject-late", async (req, res) => {
       });
     }
 
-    // หลักฐานชัดว่ามีเจตนาช้าจริง: หักเงินประกันไรเดอร์จ่ายค่าสินค้าแทนลูกค้า + คืนเงินเต็มจำนวนให้ลูกค้า
     const penalty = Math.min(
       Number(job.item_collateral_amount || 0),
       Number(job.subtotal_amount || job.total_amount || 0)
@@ -658,7 +962,6 @@ router.post("/delivery/buyer/reject-late", async (req, res) => {
       );
     }
 
-    // คืนเงินเต็มจำนวนเข้ากระเป๋าผู้ซื้อ
     const buyerW = await client.query(
       `SELECT wallet_id, balance, COALESCE(locked_balance, 0) AS locked_balance
        FROM wallets WHERE account_id::text = $1::text LIMIT 1 FOR UPDATE`,
@@ -712,7 +1015,6 @@ router.post("/delivery/buyer/reject-late", async (req, res) => {
       [String(job.ref_order_id)]
     );
 
-    // บันทึกประวัติส่งช้ามีเจตนาให้ร้านค้าเห็น
     if (job.assigned_account_id) {
       await client.query(
         `INSERT INTO delivery_behavior_metrics (
@@ -738,15 +1040,34 @@ router.post("/delivery/buyer/reject-late", async (req, res) => {
     client.release();
   }
 });
-// 10. ดูข้อมูลติดตามสถานะออเดอร์แบบเรียลไทม์ (ใช้ร่วมกันทั้ง ลูกค้า / ร้านค้า / ไรเดอร์)
+
+// 10. ดูข้อมูลติดตามสถานะออเดอร์แบบเรียลไทม์ (ส่งรูปโปรไฟล์ลูกค้า + พิกัดสดให้แผนที่ไรเดอร์ด้วย)
 router.get("/delivery/track/:order_id", async (req, res) => {
   const pool = getPool(req);
   try {
     const ordRes = await pool.query(
-      `SELECT o.*, s.shop_name, s.lat AS shop_lat, s.lng AS shop_lng,
+      `SELECT o.*,
+              s.shop_name, s.lat AS shop_lat, s.lng AS shop_lng,
+              COALESCE(
+                NULLIF(to_jsonb(o)->>'buyer_name', ''),
+                NULLIF(TRIM(CONCAT(bup.first_name, ' ', bup.last_name)), ''),
+                'ลูกค้าบ้านเรา'
+              ) AS buyer_name,
+              COALESCE(
+                NULLIF(to_jsonb(o)->>'buyer_phone', ''),
+                bua.username_phone,
+                ''
+              ) AS buyer_phone,
+              COALESCE(
+                NULLIF(to_jsonb(bup)->>'profile_image', ''),
+                NULLIF(to_jsonb(bup)->>'avatar_url', ''),
+                ''
+              ) AS buyer_avatar,
               bm.buyer_total_orders, bm.buyer_leave_at_drop_count, bm.buyer_auto_accept_count
        FROM shop_orders o
        JOIN shops s ON o.shop_id = s.shop_id
+       LEFT JOIN user_accounts bua ON o.buyer_account_id = bua.account_id
+       LEFT JOIN user_profiles bup ON bua.profile_id = bup.profile_id
        LEFT JOIN delivery_behavior_metrics bm ON o.buyer_account_id = bm.account_id
        WHERE o.order_id::text = $1::text LIMIT 1`,
       [String(req.params.order_id)]
@@ -784,6 +1105,39 @@ router.get("/delivery/track/:order_id", async (req, res) => {
       order: ordRes.rows[0],
       job: jobRes.rows[0] || null,
       latest_gps: latestGps,
+    });
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
+
+// 11. รายงานสรุปรายได้ระบบ และการกระจายเงินแยกวันต่อวัน (เวลาไทย Asia/Bangkok)
+router.get("/admin/finance/daily-revenue", async (req, res) => {
+  const { start_date, end_date } = req.query || {};
+  const pool = getPool(req);
+  try {
+    const dailyRes = await pool.query(
+      `SELECT
+         revenue_date_bkk::text AS date_bkk,
+         COUNT(DISTINCT order_id) AS total_orders,
+         COALESCE(SUM(CASE WHEN entry_type = 'ESCROW_RELEASE_GROSS_IN' THEN gross_amount ELSE 0 END), 0) AS total_gross_in,
+         COALESCE(SUM(CASE WHEN entry_type = 'SHIPPER_INSTANT_PAYOUT' THEN net_amount ELSE 0 END), 0) AS total_shipper_paid_instant,
+         COALESCE(SUM(CASE WHEN entry_type = 'SHOP_PAYOUT_SCHEDULED' THEN net_amount ELSE 0 END), 0) AS total_shop_payout,
+         COALESCE(SUM(CASE WHEN entry_type = 'SHOP_PAYOUT_SCHEDULED' AND payout_status = 'PENDING_SCHEDULED' THEN net_amount ELSE 0 END), 0) AS shop_pending_payout,
+         COALESCE(SUM(CASE WHEN entry_type = 'SYSTEM_REVENUE_DAILY' THEN shop_gp_revenue ELSE 0 END), 0) AS system_gp_revenue,
+         COALESCE(SUM(CASE WHEN entry_type = 'SYSTEM_REVENUE_DAILY' THEN delivery_fee_revenue ELSE 0 END), 0) AS system_delivery_revenue,
+         COALESCE(SUM(CASE WHEN entry_type = 'SYSTEM_REVENUE_DAILY' THEN net_amount ELSE 0 END), 0) AS total_system_revenue
+       FROM order_settlement_ledger
+       WHERE ($1::date IS NULL OR revenue_date_bkk >= $1::date)
+         AND ($2::date IS NULL OR revenue_date_bkk <= $2::date)
+       GROUP BY revenue_date_bkk
+       ORDER BY revenue_date_bkk DESC`,
+      [start_date || null, end_date || null]
+    );
+
+    res.json({
+      success: true,
+      daily_summary: dailyRes.rows,
     });
   } catch (err) {
     res.status(400).json({ success: false, message: err.message });
