@@ -736,7 +736,6 @@ router.post("/delivery/buyer/reject-late", async (req, res) => {
     client.release();
   }
 });
-
 // 10. ดูข้อมูลติดตามสถานะออเดอร์แบบเรียลไทม์ (ใช้ร่วมกันทั้ง ลูกค้า / ร้านค้า / ไรเดอร์)
 router.get("/delivery/track/:order_id", async (req, res) => {
   const pool = getPool(req);
@@ -753,7 +752,11 @@ router.get("/delivery/track/:order_id", async (req, res) => {
     if (ordRes.rowCount === 0) return res.status(404).json({ success: false, message: "ไม่พบคำสั่งซื้อ" });
 
     const jobRes = await pool.query(
-      `SELECT j.*, sp.full_name AS shipper_name, sp.phone AS shipper_phone, sp.vehicle_plate,
+      `SELECT j.*,
+              sp.full_name AS shipper_name,
+              sp.phone AS shipper_phone,
+              COALESCE(to_jsonb(sp)->>'license_plate', to_jsonb(sp)->>'vehicle_plate') AS vehicle_plate,
+              COALESCE(to_jsonb(sp)->>'license_plate', to_jsonb(sp)->>'vehicle_plate') AS license_plate,
               sm.shipper_total_deliveries, sm.shipper_on_time_count, sm.shipper_late_count,
               sm.shipper_rating_sum, sm.shipper_rating_count
        FROM shipper_job_board j
