@@ -1658,5 +1658,348 @@ router.get("/shipper/performance-dashboard/:account_id", async (req, res) => {
 });
 
 
+// ==================== 1. ดึงรายชื่อรถ/ไรเดอร์ของร้าน + เช็กสถานะสด (ว่าง/ติดงาน/ไม่ออนไลน์/ปิดรับงาน) + ระยะห่างจากร้าน ====================
+router.get("/merchant/riders-availability/:shop_id", async (req, res) => {
+  const { shop_id } = req.params;
+  const pool = getPool(req);
+
+  try {
+    const shopRes = await pool.query(
+      `SELECT shop_id, shop_name, lat, lng FROM shops WHERE shop_id::text = $1::text LIMIT 1`,
+      [String(shop_id)]
+    );
+    if (shopRes.rowCount === 0) {
+      return res.status(404).json({ success: false, message: "ไม่พบข้อมูลร้านค้า" });
+    }
+    const shop = shopRes.rows[0];
+    const shopLat = Number(shop.lat);
+    const shopLng = Number(shop.lng);
+
+    // ดึงไรเดอร์ที่ร้านตั้งเป็น "พึงพอใจ (PREFERRED)" และไรเดอร์ทั้งหมดที่เคยวิ่งงานให้ร้านนี้
+    const ridersRes = await pool.query(
+      `WITH shop_history AS (
+         SELECT
+           j.assigned_account_id AS account_id,
+           MAX(j.assigned_shipper_id::text) AS shipper_id,
+           COUNT(*) FILTER (WHERE j.status = 'COMPLETED')::int AS shop_completed_count,
+           COUNT(*) FILTER (WHERE j.status = 'COMPLETED' AND (j.completed_at AT TIME ZONE 'Asia/Bangkok')::date = (NOW() AT TIME ZONE 'Asia/Bangkok')::date)::int AS shop_completed_today,
+           COUNT(*) FILTER (WHERE j.status = 'COMPLETED' AND COALESCE(j.delivery_time_diff_minutes, 0) >= 0)::int AS shop_on_time_count,
+           ROUND(AVG(j.rating) FILTER (WHERE j.status = 'COMPLETED' AND j.rating IS NOT NULL), 2) AS customer_avg_rating,
+           COUNT(j.rating) FILTER (WHERE j.status = 'COMPLETED' AND j.rating IS NOT NULL)::int AS customer_rating_count
+         FROM shipper_job_board j
+         JOIN shop_orders o ON j.ref_order_id = o.order_id
+         WHERE o.shop_id::text = $1::text
+           AND j.assigned_account_id IS NOT NULL
+         GROUP BY j.assigned_account_id
+       ),
+       all_candidates AS (
+         SELECT
+           COALESCE(spr.shipper_account_id, sh.account_id) AS account_id,
+           COALESCE(spr.shipper_id::text, sh.shipper_id) AS shipper_id,
+           COALESCE(spr.relation_type, 'NONE') AS relation_type,
+           spr.note AS preference_note,
+           COALESCE(sh.shop_completed_count, 0) AS shop_completed_count,
+           COALESCE(sh.shop_completed_today, 0) AS shop_completed_today,
+           COALESCE(sh.shop_on_time_count, 0) AS shop_on_time_count,
+           sh.customer_avg_rating,
+           COALESCE(sh.customer_rating_count, 0) AS customer_rating_count
+         FROM shop_history sh
+         FULL OUTER JOIN shop_preferred_riders spr
+           ON spr.shop_id::text = $1::text
+          AND spr.shipper_account_id = sh.account_id
+          AND spr.status = 'ACTIVE'
+         WHERE COALESCE(spr.relation_type, 'NONE') <> 'BLOCKED'
+       )
+       SELECT
+         c.*,
+         COALESCE(sp.full_name, 'ไรเดอร์บ้านเรา') AS shipper_name,
+         COALESCE(sp.phone, '') AS shipper_phone,
+         COALESCE(sp.shipper_code, '') AS shipper_code,
+         COALESCE(to_jsonb(sp)->>'license_plate', to_jsonb(sp)->>'vehicle_plate', '-') AS license_plate,
+         COALESCE(to_jsonb(sp)->>'vehicle_type', 'รถจักรยานยนต์') AS vehicle_type,
+         COALESCE(
+           NULLIF(to_jsonb(sp)->>'avatar_url', ''),
+           NULLIF(to_jsonb(sp)->>'face_photo_url', ''),
+           NULLIF(to_jsonb(up)->>'profile_image', ''),
+           NULLIF(to_jsonb(up)->>'avatar_url', ''),
+           ''
+         ) AS shipper_avatar,
+         COALESCE(to_jsonb(sp)->>'status', 'ACTIVE') AS profile_status,
+         to_jsonb(sp)->>'is_online' AS is_online_raw,
+         COALESCE(
+           (SELECT g.lat FROM shipper_job_gps_logs g WHERE g.account_id = c.account_id ORDER BY g.recorded_at DESC LIMIT 1),
+           NULLIF(to_jsonb(sp)->>'current_lat', '')::double precision,
+           NULLIF(to_jsonb(sp)->>'lat', '')::double precision,
+           NULLIF(to_jsonb(sp)->>'registered_lat', '')::double precision,
+           NULLIF(to_jsonb(sp)->>'base_lat', '')::double precision
+         ) AS rider_lat,
+         COALESCE(
+           (SELECT g.lng FROM shipper_job_gps_logs g WHERE g.account_id = c.account_id ORDER BY g.recorded_at DESC LIMIT 1),
+           NULLIF(to_jsonb(sp)->>'current_lng', '')::double precision,
+           NULLIF(to_jsonb(sp)->>'lng', '')::double precision,
+           NULLIF(to_jsonb(sp)->>'registered_lng', '')::double precision,
+           NULLIF(to_jsonb(sp)->>'base_lng', '')::double precision
+         ) AS rider_lng,
+         (
+           SELECT jb.job_no FROM shipper_job_board jb
+           WHERE jb.assigned_account_id = c.account_id
+             AND jb.status IN ('ACCEPTED', 'MERCHANT_HANDED_OVER', 'PICKED_UP', 'DELIVERED_PENDING_CONFIRM')
+           LIMIT 1
+         ) AS active_busy_job_no,
+         (
+           SELECT ROUND(AVG(srr.rating), 2)
+           FROM shop_rider_reviews srr
+           WHERE srr.shop_id::text = $1::text AND srr.shipper_account_id = c.account_id
+         ) AS shop_avg_rating
+       FROM all_candidates c
+       LEFT JOIN shipper_profiles sp ON sp.account_id = c.account_id
+       LEFT JOIN user_accounts ua ON ua.account_id = c.account_id
+       LEFT JOIN user_profiles up ON up.profile_id = ua.profile_id`,
+      [String(shop_id)]
+    );
+
+    const formatted = ridersRes.rows.map((r) => {
+      // คำนวณระยะห่างจากร้าน (กม.)
+      let distanceKm = null;
+      if (
+        Number.isFinite(shopLat) &&
+        Number.isFinite(shopLng) &&
+        r.rider_lat != null &&
+        r.rider_lng != null &&
+        Number.isFinite(Number(r.rider_lat)) &&
+        Number.isFinite(Number(r.rider_lng))
+      ) {
+        const R = 6371;
+        const dLat = ((Number(r.rider_lat) - shopLat) * Math.PI) / 180;
+        const dLng = ((Number(r.rider_lng) - shopLng) * Math.PI) / 180;
+        const a =
+          Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+          Math.cos((shopLat * Math.PI) / 180) *
+            Math.cos((Number(r.rider_lat) * Math.PI) / 180) *
+            Math.sin(dLng / 2) *
+            Math.sin(dLng / 2);
+        const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+        distanceKm = Number((R * c).toFixed(2));
+      }
+
+      // ตรวจสอบสถานะความพร้อมรับงานจริง
+      const profStatus = String(r.profile_status || "ACTIVE").toUpperCase();
+      const onlineFlag = String(r.is_online_raw ?? "true").toLowerCase();
+
+      let availabilityStatus = "AVAILABLE"; // ว่างพร้อมรับงาน
+      let availabilityLabel = "ว่าง • พร้อมรับงาน";
+      let canCallDirect = true;
+
+      if (["SUSPENDED", "INACTIVE", "EXPIRED", "REJECTED", "CLOSED"].includes(profStatus)) {
+        availabilityStatus = "CLOSED";
+        availabilityLabel = "ปิดการรับงาน / พักสิทธิ์";
+        canCallDirect = false;
+      } else if (onlineFlag === "false" || onlineFlag === "0") {
+        availabilityStatus = "OFFLINE";
+        availabilityLabel = "ไม่ออนไลน์ (ปิดรับงานชั่วคราว)";
+        canCallDirect = false;
+      } else if (r.active_busy_job_no) {
+        availabilityStatus = "BUSY";
+        availabilityLabel = `ติดงานจัดส่งอยู่ (#${r.active_busy_job_no})`;
+        canCallDirect = false;
+      }
+
+      const onTimePercent =
+        r.shop_completed_count > 0
+          ? Math.round((r.shop_on_time_count / r.shop_completed_count) * 100)
+          : 100;
+
+      return {
+        ...r,
+        distance_km: distanceKm,
+        availability_status: availabilityStatus,
+        availability_label: availabilityLabel,
+        can_call_direct: canCallDirect,
+        on_time_percent: onTimePercent,
+      };
+    });
+
+    // เรียงลำดับ: รถที่พึงพอใจขึ้นก่อน -> รถที่ว่างพร้อมรับงาน -> ระยะห่างใกล้ร้านที่สุด
+    formatted.sort((a, b) => {
+      if (a.relation_type === "PREFERRED" && b.relation_type !== "PREFERRED") return -1;
+      if (a.relation_type !== "PREFERRED" && b.relation_type === "PREFERRED") return 1;
+      if (a.can_call_direct && !b.can_call_direct) return -1;
+      if (!a.can_call_direct && b.can_call_direct) return 1;
+      if (a.distance_km != null && b.distance_km != null) return a.distance_km - b.distance_km;
+      return b.shop_completed_count - a.shop_completed_count;
+    });
+
+    res.json({
+      success: true,
+      shop,
+      riders: formatted,
+    });
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
+
+// ==================== 2. ร้านค้ากด "แพ็คสำเร็จ -> เรียกรถ" (เลือกโพสต์ลง Board ทั่วไป หรือ เรียกตรงรถที่พึงพอใจ) ====================
+router.post("/merchant/orders/:order_id/dispatch", async (req, res) => {
+  const { order_id } = req.params;
+  const {
+    shop_id,
+    dispatch_mode = "BOARD", // 'BOARD' | 'PREFERRED_RIDER'
+    target_shipper_account_id = null,
+    packed_photo_url = null,
+  } = req.body || {};
+
+  const pool = getPool(req);
+  const client = await pool.connect();
+
+  try {
+    await client.query("BEGIN");
+
+    const ordRes = await client.query(
+      `SELECT o.*, s.shop_name, s.address AS shop_address, s.lat AS shop_lat, s.lng AS shop_lng
+       FROM shop_orders o
+       JOIN shops s ON o.shop_id = s.shop_id
+       WHERE o.order_id::text = $1::text
+       FOR UPDATE`,
+      [String(order_id)]
+    );
+    if (ordRes.rowCount === 0) throw new Error("ไม่พบคำสั่งซื้อ");
+    const order = ordRes.rows[0];
+
+    let targetRiderName = "";
+    if (dispatch_mode === "PREFERRED_RIDER") {
+      if (!target_shipper_account_id) {
+        throw new Error("กรุณาเลือกรถ/ไรเดอร์ที่ต้องการเรียกใช้บริการ");
+      }
+
+      // ตรวจสอบซ้ำอีกรอบว่าไรเดอร์ไม่ได้เพิ่งกดรับงานอื่นหรือปิดรับงานไปเมื่อเสี้ยววินาทีที่แล้ว
+      const busyCheck = await client.query(
+        `SELECT job_no FROM shipper_job_board
+         WHERE assigned_account_id::text = $1::text
+           AND status IN ('ACCEPTED', 'MERCHANT_HANDED_OVER', 'PICKED_UP', 'DELIVERED_PENDING_CONFIRM')
+         LIMIT 1`,
+        [String(target_shipper_account_id)]
+      );
+      if (busyCheck.rowCount > 0) {
+        throw new Error("ไรเดอร์ท่านนี้เพิ่งติดงานจัดส่งอื่น กรุณาเลือกคันอื่นหรือโพสต์ลงกระดานทั่วไป");
+      }
+
+      const profCheck = await client.query(
+        `SELECT full_name,
+                COALESCE(to_jsonb(sp)->>'status', 'ACTIVE') AS status,
+                COALESCE(to_jsonb(sp)->>'is_online', 'true') AS is_online
+         FROM shipper_profiles sp
+         WHERE account_id::text = $1::text
+         LIMIT 1`,
+        [String(target_shipper_account_id)]
+      );
+      const prof = profCheck.rows[0];
+      if (!prof) throw new Error("ไม่พบข้อมูลโปรไฟล์ไรเดอร์");
+      if (
+        ["SUSPENDED", "INACTIVE", "EXPIRED", "REJECTED", "CLOSED"].includes(
+          String(prof.status).toUpperCase()
+        ) ||
+        String(prof.is_online).toLowerCase() === "false"
+      ) {
+        throw new Error("ไรเดอร์ท่านนี้ไม่ออนไลน์หรือปิดการรับงานอยู่ กรุณาเลือกคันอื่น");
+      }
+      targetRiderName = prof.full_name || "ไรเดอร์ประจำร้าน";
+    }
+
+    // อัปเดตสถานะออเดอร์ร้านค้าเป็น READY_FOR_PICKUP
+    await client.query(
+      `UPDATE shop_orders
+       SET status = 'READY_FOR_PICKUP',
+           packed_photo_url = COALESCE($2, packed_photo_url),
+           updated_at = NOW()
+       WHERE order_id::text = $1::text`,
+      [String(order_id), packed_photo_url || null]
+    );
+
+    // ตรวจสอบว่ามีใบงานใน shipper_job_board แล้วหรือยัง
+    const existingJob = await client.query(
+      `SELECT * FROM shipper_job_board WHERE ref_order_id::text = $1::text ORDER BY created_at DESC LIMIT 1`,
+      [String(order_id)]
+    );
+
+    let jobRow = null;
+    if (existingJob.rowCount > 0) {
+      const upd = await client.query(
+        `UPDATE shipper_job_board
+         SET status = 'OPEN',
+             dispatch_mode = $2,
+             target_shipper_account_id = $3::uuid,
+             target_expires_at = CASE WHEN $2 = 'PREFERRED_RIDER' THEN NOW() + INTERVAL '2 minutes' ELSE NULL END,
+             updated_at = NOW()
+         WHERE job_id::text = $1::text
+         RETURNING *`,
+        [
+          String(existingJob.rows[0].job_id),
+          dispatch_mode === "PREFERRED_RIDER" ? "PREFERRED_RIDER" : "BOARD",
+          dispatch_mode === "PREFERRED_RIDER" ? String(target_shipper_account_id) : null,
+        ]
+      );
+      jobRow = upd.rows[0];
+    } else {
+      const jobNo = `JOB-${order.order_no || Date.now()}`;
+      const verifyCode = String(Math.floor(100000 + Math.random() * 900000));
+      const collateral = Number(order.subtotal_amount || 0);
+      const netEarning = Number(order.delivery_fee || 0);
+
+      const ins = await client.query(
+        `INSERT INTO shipper_job_board (
+           job_no, ref_order_id, service_category, status,
+           pickup_name, pickup_address, pickup_lat, pickup_lng,
+           dropoff_name, dropoff_address, dropoff_lat, dropoff_lng,
+           item_collateral_amount, shipper_net_earning, pickup_verify_code,
+           dispatch_mode, target_shipper_account_id, target_expires_at
+         ) VALUES (
+           $1, $2::uuid, 'FOOD_DELIVERY', 'OPEN',
+           $3, $4, $5, $6,
+           $7, $8, $9, $10,
+           $11, $12, $13,
+           $14, $15::uuid,
+           CASE WHEN $14 = 'PREFERRED_RIDER' THEN NOW() + INTERVAL '2 minutes' ELSE NULL END
+         )
+         RETURNING *`,
+        [
+          jobNo,
+          String(order.order_id),
+          order.shop_name || "ร้านค้าบ้านเรา",
+          order.shop_address || "",
+          order.shop_lat || null,
+          order.shop_lng || null,
+          order.buyer_name || "ลูกค้าบ้านเรา",
+          order.delivery_address || "",
+          order.delivery_lat || null,
+          order.delivery_lng || null,
+          collateral,
+          netEarning,
+          verifyCode,
+          dispatch_mode === "PREFERRED_RIDER" ? "PREFERRED_RIDER" : "BOARD",
+          dispatch_mode === "PREFERRED_RIDER" ? String(target_shipper_account_id) : null,
+        ]
+      );
+      jobRow = ins.rows[0];
+    }
+
+    await client.query("COMMIT");
+    res.json({
+      success: true,
+      job: jobRow,
+      message:
+        dispatch_mode === "PREFERRED_RIDER"
+          ? `ส่งคำขอเรียกรถตรงไปยัง "${targetRiderName}" เรียบร้อยแล้ว! (สงวนสิทธิ์รับงาน 2 นาที)`
+          : "ส่งออเดอร์ขึ้นกระดานรับงานทั่วไปเรียบร้อยแล้ว!",
+    });
+  } catch (err) {
+    await client.query("ROLLBACK");
+    res.status(400).json({ success: false, message: err.message });
+  } finally {
+    client.release();
+  }
+});
+
+
 router.startDeliveryAutomationWorker = startDeliveryAutomationWorker;
 module.exports = router;
