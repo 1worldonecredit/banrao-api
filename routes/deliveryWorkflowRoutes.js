@@ -1908,7 +1908,6 @@ router.get("/merchant/riders-availability/:shop_id", async (req, res) => {
   }
 });
 
-
 // ==================== 2. ร้านค้ากด "แพ็คสำเร็จ -> เรียกรถ" (เลือกโพสต์ลง Board ทั่วไป หรือ เรียกตรงรถที่พึงพอใจ) ====================
 router.post("/merchant/orders/:order_id/dispatch", async (req, res) => {
   const { order_id } = req.params;
@@ -1976,7 +1975,6 @@ router.post("/merchant/orders/:order_id/dispatch", async (req, res) => {
       targetRiderName = prof.full_name || "ไรเดอร์ประจำร้าน";
     }
 
-    // ถ้ามีรูปหลังแพ็คส่งมาและยังไม่เป็น URL ของ R2 ให้แนบ/อัปโหลดผ่าน R2 helper ของโปรเจกต์ (ถ้ามี)
     const incomingPhoto = packed_photo_url || after_pack_url || null;
     let r2PhotoUrl = incomingPhoto;
     if (
@@ -1998,7 +1996,6 @@ router.post("/merchant/orders/:order_id/dispatch", async (req, res) => {
       }
     }
 
-    // อัปเดตสถานะออเดอร์ร้านค้าเป็น READY_FOR_PICKUP (ไม่แตะคอลัมน์ packed_photo_url ที่ไม่มีในตาราง)
     await client.query(
       `UPDATE shop_orders
        SET status = 'READY_FOR_PICKUP',
@@ -2013,7 +2010,6 @@ router.post("/merchant/orders/:order_id/dispatch", async (req, res) => {
         ? String(target_shipper_account_id)
         : null;
 
-    // ตรวจสอบว่ามีใบงานใน shipper_job_board แล้วหรือยัง
     const existingJob = await client.query(
       `SELECT * FROM shipper_job_board WHERE ref_order_id::text = $1::text ORDER BY created_at DESC LIMIT 1`,
       [String(order_id)]
@@ -2023,12 +2019,12 @@ router.post("/merchant/orders/:order_id/dispatch", async (req, res) => {
     if (existingJob.rowCount > 0) {
       const upd = await client.query(
         `UPDATE shipper_job_board
-    SET status = 'OPEN',
-    dispatch_mode = $2,
-    target_shipper_account_id = NULLIF($3, '')::uuid,
-    target_expires_at = CASE WHEN $2 = 'PREFERRED_RIDER' THEN NOW() + INTERVAL '2 minutes' ELSE NULL END,
-    updated_at = NOW()
-    WHERE job_id::text = $1::text
+         SET status = 'OPEN',
+             dispatch_mode = $2::text,
+             target_shipper_account_id = NULLIF($3::text, '')::uuid,
+             target_expires_at = CASE WHEN $2::text = 'PREFERRED_RIDER' THEN NOW() + INTERVAL '2 minutes' ELSE NULL END,
+             updated_at = NOW()
+         WHERE job_id::text = $1::text
          RETURNING *`,
         [String(existingJob.rows[0].job_id), normalizedMode, targetAccountParam]
       );
@@ -2051,8 +2047,8 @@ router.post("/merchant/orders/:order_id/dispatch", async (req, res) => {
            $3, $4, $5, $6,
            $7, $8, $9, $10,
            $11, $12, $13,
-           $14, NULLIF($15, '')::uuid,
-           CASE WHEN $14 = 'PREFERRED_RIDER' THEN NOW() + INTERVAL '2 minutes' ELSE NULL END
+           $14::text, NULLIF($15::text, '')::uuid,
+           CASE WHEN $14::text = 'PREFERRED_RIDER' THEN NOW() + INTERVAL '2 minutes' ELSE NULL END
          )
          RETURNING *`,
         [
