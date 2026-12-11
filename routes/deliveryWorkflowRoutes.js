@@ -1360,6 +1360,169 @@ function startDeliveryAutomationWorker(pgPool) {
   }, 30000);
 }
 
+
+
+
+// ==================== ร้านค้ากด "ตั้งเป็นไรเดอร์ประจำร้าน" / "ยกเลิก" / "งดรับงาน" (Append-only Toggle) ====================
+router.post("/merchant/preferred-rider", async (req, res) => {
+  const {
+    shop_id,
+    shipper_account_id,
+    shipper_id = null,
+    relation_type = "PREFERRED", // 'PREFERRED' | 'BLOCKED' | 'NONE' (ยกเลิก)
+    note = "",
+  } = req.body || {};
+  const pool = getPool(req);
+
+  try {
+    if (!shop_id || !shipper_account_id) {
+      throw new Error("ข้อมูลร้านค้าหรือไรเดอร์ไม่ครบถ้วน");
+    }
+
+    // ปิดสถานะเดิมก่อนเสมอ (ไม่ลบประวัติทิ้ง)
+    await pool.query(
+      `UPDATE shop_preferred_riders
+       SET status = 'INACTIVE', updated_at = NOW()
+       WHERE shop_id::text = $1::text
+         AND shipper_account_id::text = $2::text
+         AND status = 'ACTIVE'`,
+      [String(shop_id), String(shipper_account_id)]
+    );
+
+    if (relation_type === "PREFERRED" || relation_type === "BLOCKED") {
+      await pool.query(
+        `INSERT INTO shop_preferred_riders
+          (shop_id, shipper_account_id, shipper_id, relation_type, status, note)
+         VALUES ($1::uuid, $2::uuid, $3::uuid, $4, 'ACTIVE', $5)`,
+        [
+          String(shop_id),
+          String(shipper_account_id),
+          shipper_id ? String(shipper_id) : null,
+          relation_type,
+          String(note || ""),
+        ]
+      );
+    }
+
+    res.json({
+      success: true,
+      message:
+        relation_type === "PREFERRED"
+          ? "บันทึกเป็นไรเดอร์ประจำร้านเรียบร้อยแล้ว ระบบจะส่งงานใหม่ให้ไรเดอร์ท่านนี้เห็นก่อนใคร!"
+          : relation_type === "BLOCKED"
+          ? "บันทึกงดรับงานจากไรเดอร์ท่านนี้เรียบร้อยแล้ว"
+          : "ยกเลิกสถานะเรียบร้อยแล้ว",
+    });
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
+
+// ==================== ร้านค้าให้คะแนนดาวและประเมินไรเดอร์หลังส่งงานเสร็จ ====================
+router.post("/merchant/rate-rider", async (req, res) => {
+  const {
+    shop_id,
+    order_id,
+    job_id,
+    shipper_account_id,
+    rating = 5,
+    tags = [],
+    comment = "",
+  } = req.body || {};
+  const pool = getPool(req);
+
+  try {
+    const safeRating = Math.min(5, Math.max(1, Number(rating || 5)));
+    await pool.query(
+      `INSERT INTO shop_rider_reviews
+        (shop_id, order_id, job_id, shipper_account_id, rating, tags, comment)
+       VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5, $6::text[], $7)
+       ON CONFLICT (job_id) DO UPDATE SET
+         rating = EXCLUDED.rating,
+         tags = EXCLUDED.tags,
+         comment = EXCLUDED.comment`,
+      [
+        String(shop_id),
+        String(order_id),
+        String(job_id),
+        String(shipper_account_id),
+        safeRating,
+        Array.isArray(tags) ? tags : [],
+        String(comment || ""),
+      ]
+    );
+
+    res.json({
+      success: true,
+      message: "บันทึกคะแนนประเมินไรเดอร์เรียบร้อยแล้ว",
+    });
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
+
+// ==================== หลังบ้านไรเดอร์: สรุปงานส่งสำเร็จวันนี้, อัตราตรงเวลา, ดาวลูกค้า/ร้านค้า และจำนวนร้านประจำ ====================
+router.get("/shipper/performance-dashboard/:account_id", async (req, res) => {
+  const { account_id } = req.params;
+  const pool = getPool(req);
+
+  try {
+    const statsRes = await pool.query(
+      `SELECT
+         COUNT(*) FILTER (WHERE status = 'COMPLETED' AND (completed_at AT TIME ZONE 'Asia/Bangkok')::date = (NOW() AT TIME ZONE 'Asia/Bangkok')::date)::int AS completed_today,
+         COALESCE(SUM(shipper_net_earning) FILTER (WHERE status = 'COMPLETED' AND (completed_at AT TIME ZONE 'Asia/Bangkok')::date = (NOW() AT TIME ZONE 'Asia/Bangkok')::date), 0) AS earning_today,
+         COUNT(*) FILTER (WHERE status = 'COMPLETED')::int AS total_completed_all,
+         COALESCE(SUM(shipper_net_earning) FILTER (WHERE status = 'COMPLETED'), 0) AS total_earning_all,
+         COUNT(*) FILTER (WHERE status = 'COMPLETED' AND COALESCE(delivery_time_diff_minutes, 0) >= 0)::int AS total_on_time,
+         ROUND(AVG(rating) FILTER (WHERE status = 'COMPLETED' AND rating IS NOT NULL), 2) AS avg_customer_rating,
+         COUNT(rating) FILTER (WHERE status = 'COMPLETED' AND rating IS NOT NULL)::int AS customer_rating_count
+       FROM shipper_job_board
+       WHERE assigned_account_id::text = $1::text`,
+      [String(account_id)]
+    );
+
+    const preferredCountRes = await pool.query(
+      `SELECT COUNT(DISTINCT shop_id)::int AS favorite_shop_count
+       FROM shop_preferred_riders
+       WHERE shipper_account_id::text = $1::text
+         AND relation_type = 'PREFERRED'
+         AND status = 'ACTIVE'`,
+      [String(account_id)]
+    );
+
+    const recentReviewsRes = await pool.query(
+      `SELECT
+         j.job_no,
+         j.pickup_name AS shop_name,
+         j.rating AS customer_rating,
+         j.review_comment AS customer_review,
+         j.delivery_time_diff_minutes,
+         j.shipper_net_earning,
+         j.completed_at,
+         srr.rating AS shop_rating,
+         srr.comment AS shop_review
+       FROM shipper_job_board j
+       LEFT JOIN shop_rider_reviews srr ON srr.job_id = j.job_id
+       WHERE j.assigned_account_id::text = $1::text
+         AND j.status = 'COMPLETED'
+       ORDER BY j.completed_at DESC
+       LIMIT 30`,
+      [String(account_id)]
+    );
+
+    res.json({
+      success: true,
+      stats: {
+        ...statsRes.rows[0],
+        favorite_shop_count: preferredCountRes.rows[0]?.favorite_shop_count || 0,
+      },
+      recent_jobs: recentReviewsRes.rows,
+    });
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
+
 // ==================== 1. หลังบ้านร้านค้า: แสดงทั้งรถที่เคยส่งให้ร้าน + รถที่ลงทะเบียนในพื้นที่ใกล้ร้าน ====================
 router.get("/merchant/delivery-dashboard/:shop_id", async (req, res) => {
   const { shop_id } = req.params;
@@ -1576,166 +1739,6 @@ router.get("/merchant/delivery-dashboard/:shop_id", async (req, res) => {
   }
 });
 
-// ==================== ร้านค้ากด "ตั้งเป็นไรเดอร์ประจำร้าน" / "ยกเลิก" / "งดรับงาน" (Append-only Toggle) ====================
-router.post("/merchant/preferred-rider", async (req, res) => {
-  const {
-    shop_id,
-    shipper_account_id,
-    shipper_id = null,
-    relation_type = "PREFERRED", // 'PREFERRED' | 'BLOCKED' | 'NONE' (ยกเลิก)
-    note = "",
-  } = req.body || {};
-  const pool = getPool(req);
-
-  try {
-    if (!shop_id || !shipper_account_id) {
-      throw new Error("ข้อมูลร้านค้าหรือไรเดอร์ไม่ครบถ้วน");
-    }
-
-    // ปิดสถานะเดิมก่อนเสมอ (ไม่ลบประวัติทิ้ง)
-    await pool.query(
-      `UPDATE shop_preferred_riders
-       SET status = 'INACTIVE', updated_at = NOW()
-       WHERE shop_id::text = $1::text
-         AND shipper_account_id::text = $2::text
-         AND status = 'ACTIVE'`,
-      [String(shop_id), String(shipper_account_id)]
-    );
-
-    if (relation_type === "PREFERRED" || relation_type === "BLOCKED") {
-      await pool.query(
-        `INSERT INTO shop_preferred_riders
-          (shop_id, shipper_account_id, shipper_id, relation_type, status, note)
-         VALUES ($1::uuid, $2::uuid, $3::uuid, $4, 'ACTIVE', $5)`,
-        [
-          String(shop_id),
-          String(shipper_account_id),
-          shipper_id ? String(shipper_id) : null,
-          relation_type,
-          String(note || ""),
-        ]
-      );
-    }
-
-    res.json({
-      success: true,
-      message:
-        relation_type === "PREFERRED"
-          ? "บันทึกเป็นไรเดอร์ประจำร้านเรียบร้อยแล้ว ระบบจะส่งงานใหม่ให้ไรเดอร์ท่านนี้เห็นก่อนใคร!"
-          : relation_type === "BLOCKED"
-          ? "บันทึกงดรับงานจากไรเดอร์ท่านนี้เรียบร้อยแล้ว"
-          : "ยกเลิกสถานะเรียบร้อยแล้ว",
-    });
-  } catch (err) {
-    res.status(400).json({ success: false, message: err.message });
-  }
-});
-
-// ==================== ร้านค้าให้คะแนนดาวและประเมินไรเดอร์หลังส่งงานเสร็จ ====================
-router.post("/merchant/rate-rider", async (req, res) => {
-  const {
-    shop_id,
-    order_id,
-    job_id,
-    shipper_account_id,
-    rating = 5,
-    tags = [],
-    comment = "",
-  } = req.body || {};
-  const pool = getPool(req);
-
-  try {
-    const safeRating = Math.min(5, Math.max(1, Number(rating || 5)));
-    await pool.query(
-      `INSERT INTO shop_rider_reviews
-        (shop_id, order_id, job_id, shipper_account_id, rating, tags, comment)
-       VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5, $6::text[], $7)
-       ON CONFLICT (job_id) DO UPDATE SET
-         rating = EXCLUDED.rating,
-         tags = EXCLUDED.tags,
-         comment = EXCLUDED.comment`,
-      [
-        String(shop_id),
-        String(order_id),
-        String(job_id),
-        String(shipper_account_id),
-        safeRating,
-        Array.isArray(tags) ? tags : [],
-        String(comment || ""),
-      ]
-    );
-
-    res.json({
-      success: true,
-      message: "บันทึกคะแนนประเมินไรเดอร์เรียบร้อยแล้ว",
-    });
-  } catch (err) {
-    res.status(400).json({ success: false, message: err.message });
-  }
-});
-
-// ==================== หลังบ้านไรเดอร์: สรุปงานส่งสำเร็จวันนี้, อัตราตรงเวลา, ดาวลูกค้า/ร้านค้า และจำนวนร้านประจำ ====================
-router.get("/shipper/performance-dashboard/:account_id", async (req, res) => {
-  const { account_id } = req.params;
-  const pool = getPool(req);
-
-  try {
-    const statsRes = await pool.query(
-      `SELECT
-         COUNT(*) FILTER (WHERE status = 'COMPLETED' AND (completed_at AT TIME ZONE 'Asia/Bangkok')::date = (NOW() AT TIME ZONE 'Asia/Bangkok')::date)::int AS completed_today,
-         COALESCE(SUM(shipper_net_earning) FILTER (WHERE status = 'COMPLETED' AND (completed_at AT TIME ZONE 'Asia/Bangkok')::date = (NOW() AT TIME ZONE 'Asia/Bangkok')::date), 0) AS earning_today,
-         COUNT(*) FILTER (WHERE status = 'COMPLETED')::int AS total_completed_all,
-         COALESCE(SUM(shipper_net_earning) FILTER (WHERE status = 'COMPLETED'), 0) AS total_earning_all,
-         COUNT(*) FILTER (WHERE status = 'COMPLETED' AND COALESCE(delivery_time_diff_minutes, 0) >= 0)::int AS total_on_time,
-         ROUND(AVG(rating) FILTER (WHERE status = 'COMPLETED' AND rating IS NOT NULL), 2) AS avg_customer_rating,
-         COUNT(rating) FILTER (WHERE status = 'COMPLETED' AND rating IS NOT NULL)::int AS customer_rating_count
-       FROM shipper_job_board
-       WHERE assigned_account_id::text = $1::text`,
-      [String(account_id)]
-    );
-
-    const preferredCountRes = await pool.query(
-      `SELECT COUNT(DISTINCT shop_id)::int AS favorite_shop_count
-       FROM shop_preferred_riders
-       WHERE shipper_account_id::text = $1::text
-         AND relation_type = 'PREFERRED'
-         AND status = 'ACTIVE'`,
-      [String(account_id)]
-    );
-
-    const recentReviewsRes = await pool.query(
-      `SELECT
-         j.job_no,
-         j.pickup_name AS shop_name,
-         j.rating AS customer_rating,
-         j.review_comment AS customer_review,
-         j.delivery_time_diff_minutes,
-         j.shipper_net_earning,
-         j.completed_at,
-         srr.rating AS shop_rating,
-         srr.comment AS shop_review
-       FROM shipper_job_board j
-       LEFT JOIN shop_rider_reviews srr ON srr.job_id = j.job_id
-       WHERE j.assigned_account_id::text = $1::text
-         AND j.status = 'COMPLETED'
-       ORDER BY j.completed_at DESC
-       LIMIT 30`,
-      [String(account_id)]
-    );
-
-    res.json({
-      success: true,
-      stats: {
-        ...statsRes.rows[0],
-        favorite_shop_count: preferredCountRes.rows[0]?.favorite_shop_count || 0,
-      },
-      recent_jobs: recentReviewsRes.rows,
-    });
-  } catch (err) {
-    res.status(400).json({ success: false, message: err.message });
-  }
-});
-
 // ==================== 2. เช็กสถานะรถสดตอนร้านกด "แพ็คสำเร็จ -> เรียกรถ" (ดึงทั้งรถพึงพอใจและรถในพื้นที่) ====================
 router.get("/merchant/riders-availability/:shop_id", async (req, res) => {
   const { shop_id } = req.params;
@@ -1886,26 +1889,6 @@ router.get("/merchant/riders-availability/:shop_id", async (req, res) => {
         return r.distance_km <= 25;
       });
 
-    formatted.sort((a, b) => {
-      if (a.relation_type === "PREFERRED" && b.relation_type !== "PREFERRED") return -1;
-      if (a.relation_type !== "PREFERRED" && b.relation_type === "PREFERRED") return 1;
-      if (a.can_call_direct && !b.can_call_direct) return -1;
-      if (!a.can_call_direct && b.can_call_direct) return 1;
-      if (a.distance_km != null && b.distance_km != null) return a.distance_km - b.distance_km;
-      return b.shop_completed_count - a.shop_completed_count;
-    });
-
-    res.json({
-      success: true,
-      shop,
-      riders: formatted,
-    });
-  } catch (err) {
-    res.status(400).json({ success: false, message: err.message });
-  }
-});
-
-    // เรียงลำดับ: รถที่พึงพอใจขึ้นก่อน -> รถที่ว่างพร้อมรับงาน -> ระยะห่างใกล้ร้านที่สุด
     formatted.sort((a, b) => {
       if (a.relation_type === "PREFERRED" && b.relation_type !== "PREFERRED") return -1;
       if (a.relation_type !== "PREFERRED" && b.relation_type === "PREFERRED") return 1;
