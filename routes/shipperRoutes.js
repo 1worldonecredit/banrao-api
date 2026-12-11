@@ -922,7 +922,6 @@ router.get("/shipper/jobs/board", async (req, res) => {
 });
 
 
-
 router.post("/shipper/jobs/:job_id/accept", async (req, res) => {
   const { account_id } = req.body || {};
   const pool = getPool(req);
@@ -985,7 +984,7 @@ router.post("/shipper/jobs/:job_id/accept", async (req, res) => {
             wallet_id, account_id, tx_ref, tx_type, direction,
             amount, balance_before, balance_after,
             reference_type, reference_id, counterparty_name, description, status, created_by
-         ) VALUES ($1,$2,$3,'SHIPPER_COLLATERAL_HOLD','OUT',$4,$5,$6,'SHIPPER_JOB',$7,'ระบบประกันสินค้าบ้านเรา',$8,'HELD',$2)`,
+         ) VALUES ($1,$2,$3,'SHIPPER_COLLATERAL_HOLD','OUT',$4,$5,$6,'SHIPPER_JOB',$7,'ระบบประกันสินค้าบ้านเรา',$8,'HELD',$9)`,
         [
           String(w.wallet_id),
           String(account_id),
@@ -995,6 +994,7 @@ router.post("/shipper/jobs/:job_id/accept", async (req, res) => {
           balAfter,
           String(job.job_id),
           `กันวงเงินประกันสินค้า งาน #${job.job_no}`,
+          String(account_id),
         ]
       );
     }
