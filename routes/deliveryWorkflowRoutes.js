@@ -1110,42 +1110,136 @@ router.get("/delivery/track/:order_id", async (req, res) => {
     res.status(400).json({ success: false, message: err.message });
   }
 });
-
-// 11. รายงานสรุปรายได้ระบบ และการกระจายเงินแยกวันต่อวัน (เวลาไทย Asia/Bangkok)
+// 11. รายงานสรุปรายได้ระบบ การกระจายเงินแยกวันต่อวัน + รายการย่อยรายออเดอร์ (เวลาไทย Asia/Bangkok)
 router.get("/admin/finance/daily-revenue", async (req, res) => {
-  const { start_date, end_date } = req.query || {};
+  const { start_date, end_date, shop_id } = req.query || {};
   const pool = getPool(req);
   try {
+    // (1) สรุปรายวันแยกตามวันที่เวลาไทย
     const dailyRes = await pool.query(
       `SELECT
-         revenue_date_bkk::text AS date_bkk,
-         COUNT(DISTINCT order_id) AS total_orders,
-         COALESCE(SUM(CASE WHEN entry_type = 'ESCROW_RELEASE_GROSS_IN' THEN gross_amount ELSE 0 END), 0) AS total_gross_in,
-         COALESCE(SUM(CASE WHEN entry_type = 'SHIPPER_INSTANT_PAYOUT' THEN net_amount ELSE 0 END), 0) AS total_shipper_paid_instant,
-         COALESCE(SUM(CASE WHEN entry_type = 'SHOP_PAYOUT_SCHEDULED' THEN net_amount ELSE 0 END), 0) AS total_shop_payout,
-         COALESCE(SUM(CASE WHEN entry_type = 'SHOP_PAYOUT_SCHEDULED' AND payout_status = 'PENDING_SCHEDULED' THEN net_amount ELSE 0 END), 0) AS shop_pending_payout,
-         COALESCE(SUM(CASE WHEN entry_type = 'SYSTEM_REVENUE_DAILY' THEN shop_gp_revenue ELSE 0 END), 0) AS system_gp_revenue,
-         COALESCE(SUM(CASE WHEN entry_type = 'SYSTEM_REVENUE_DAILY' THEN delivery_fee_revenue ELSE 0 END), 0) AS system_delivery_revenue,
-         COALESCE(SUM(CASE WHEN entry_type = 'SYSTEM_REVENUE_DAILY' THEN net_amount ELSE 0 END), 0) AS total_system_revenue
-       FROM order_settlement_ledger
-       WHERE ($1::date IS NULL OR revenue_date_bkk >= $1::date)
-         AND ($2::date IS NULL OR revenue_date_bkk <= $2::date)
-       GROUP BY revenue_date_bkk
-       ORDER BY revenue_date_bkk DESC`,
-      [start_date || null, end_date || null]
+         l.revenue_date_bkk::text AS date_bkk,
+         COUNT(DISTINCT l.order_id) AS total_orders,
+         COALESCE(SUM(CASE WHEN l.entry_type = 'ESCROW_RELEASE_GROSS_IN' THEN l.gross_amount ELSE 0 END), 0) AS total_gross_in,
+         COALESCE(SUM(CASE WHEN l.entry_type = 'SHIPPER_INSTANT_PAYOUT' THEN l.net_amount ELSE 0 END), 0) AS total_shipper_paid_instant,
+         COALESCE(SUM(CASE WHEN l.entry_type = 'SHOP_PAYOUT_SCHEDULED' THEN l.net_amount ELSE 0 END), 0) AS total_shop_payout,
+         COALESCE(SUM(CASE WHEN l.entry_type = 'SHOP_PAYOUT_SCHEDULED' AND l.payout_status = 'PENDING_SCHEDULED' THEN l.net_amount ELSE 0 END), 0) AS shop_pending_payout,
+         COALESCE(SUM(CASE WHEN l.entry_type = 'SHOP_PAYOUT_SCHEDULED' AND l.payout_status IN ('COMPLETED', 'PAID_INSTANT') THEN l.net_amount ELSE 0 END), 0) AS shop_paid_payout,
+         COALESCE(SUM(CASE WHEN l.entry_type = 'SYSTEM_REVENUE_DAILY' THEN l.shop_gp_revenue ELSE 0 END), 0) AS system_gp_revenue,
+         COALESCE(SUM(CASE WHEN l.entry_type = 'SYSTEM_REVENUE_DAILY' THEN l.delivery_fee_revenue ELSE 0 END), 0) AS system_delivery_revenue,
+         COALESCE(SUM(CASE WHEN l.entry_type = 'SYSTEM_REVENUE_DAILY' THEN l.net_amount ELSE 0 END), 0) AS total_system_revenue
+       FROM order_settlement_ledger l
+       WHERE ($1::date IS NULL OR l.revenue_date_bkk >= $1::date)
+         AND ($2::date IS NULL OR l.revenue_date_bkk <= $2::date)
+         AND ($3::text IS NULL OR l.shop_id::text = $3::text)
+       GROUP BY l.revenue_date_bkk
+       ORDER BY l.revenue_date_bkk DESC`,
+      [start_date || null, end_date || null, shop_id || null]
+    );
+
+    // (2) รายการเดินบัญชีรายออเดอร์ (แยกให้เห็นครบทั้ง เงินเข้าเต็มยอด / โอนไรเดอร์ทันที / รอโอนร้าน / รายได้ระบบ)
+    const entriesRes = await pool.query(
+      `SELECT
+         l.*,
+         l.revenue_date_bkk::text AS date_bkk,
+         o.order_no,
+         s.shop_name,
+         j.job_no,
+         COALESCE(j.item_collateral_amount, 0) AS shipper_collateral_amount,
+         COALESCE(j.shipper_net_earning, 0) AS shipper_net_earning_only
+       FROM order_settlement_ledger l
+       LEFT JOIN shop_orders o ON o.order_id::text = l.order_id::text
+       LEFT JOIN shops s ON s.shop_id::text = l.shop_id::text
+       LEFT JOIN shipper_job_board j ON j.job_id::text = l.job_id::text
+       WHERE ($1::date IS NULL OR l.revenue_date_bkk >= $1::date)
+         AND ($2::date IS NULL OR l.revenue_date_bkk <= $2::date)
+         AND ($3::text IS NULL OR l.shop_id::text = $3::text)
+       ORDER BY l.created_at DESC
+       LIMIT 200`,
+      [start_date || null, end_date || null, shop_id || null]
     );
 
     res.json({
       success: true,
       daily_summary: dailyRes.rows,
+      entries: entriesRes.rows,
     });
   } catch (err) {
     res.status(400).json({ success: false, message: err.message });
   }
 });
 
+// 12. ดูการตั้งค่าเงื่อนไขวัน/เวลาโอนเงินร้านค้า และ % GP หลังบ้าน
+router.get("/admin/finance/payout-schedules", async (req, res) => {
+  const pool = getPool(req);
+  try {
+    const result = await pool.query(
+      `SELECT
+         sp.*,
+         COALESCE(s.shop_name, 'ค่าเริ่มต้นทั้งระบบ (Default)') AS shop_name
+       FROM shop_payout_schedules sp
+       LEFT JOIN shops s ON s.shop_id::text = sp.shop_id::text
+       WHERE sp.is_active = TRUE
+       ORDER BY CASE WHEN sp.shop_id IS NULL THEN 0 ELSE 1 END ASC, sp.updated_at DESC`
+    );
+    res.json({ success: true, schedules: result.rows });
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
+
+// 13. บันทึก/แก้ไขเงื่อนไขวันและเวลาโอนเงินให้ร้านค้าหลังบ้าน
+router.post("/admin/finance/payout-schedules", async (req, res) => {
+  const {
+    shop_id = null,
+    payout_cycle = "DAILY", // 'INSTANT' | 'DAILY' | 'WEEKLY'
+    payout_day_of_week = 5, // 0=อาทิตย์ .. 5=ศุกร์, 6=เสาร์
+    payout_time_bkk = "18:00:00",
+    gp_percent = 10,
+    delivery_platform_fee_percent = 2,
+  } = req.body || {};
+
+  const pool = getPool(req);
+  try {
+    const cycle = ["INSTANT", "DAILY", "WEEKLY"].includes(String(payout_cycle).toUpperCase())
+      ? String(payout_cycle).toUpperCase()
+      : "DAILY";
+
+    // ปิดกฎเก่าของร้านนั้น (หรือค่าเริ่มต้นระบบ) แล้วบันทึกกฎใหม่แบบ Append-only
+    await pool.query(
+      `UPDATE shop_payout_schedules
+       SET is_active = FALSE, updated_at = NOW()
+       WHERE is_active = TRUE
+         AND (($1::text IS NULL AND shop_id IS NULL) OR shop_id::text = $1::text)`,
+      [shop_id ? String(shop_id) : null]
+    );
+
+    const ins = await pool.query(
+      `INSERT INTO shop_payout_schedules
+        (shop_id, payout_cycle, payout_day_of_week, payout_time_bkk, gp_percent, delivery_platform_fee_percent, is_active)
+       VALUES ($1::uuid, $2, $3, $4::time, $5, $6, TRUE)
+       RETURNING *`,
+      [
+        shop_id ? String(shop_id) : null,
+        cycle,
+        cycle === "WEEKLY" ? Number(payout_day_of_week ?? 5) : null,
+        String(payout_time_bkk || "18:00:00"),
+        Number(gp_percent ?? 10),
+        Number(delivery_platform_fee_percent ?? 2),
+      ]
+    );
+
+    res.json({
+      success: true,
+      message: "บันทึกเงื่อนไขวันและเวลาโอนเงินร้านค้าเรียบร้อยแล้ว",
+      schedule: ins.rows[0],
+    });
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
 // ตัวทำงานอัตโนมัติทุก 30 วินาที:
-// (A) ยืนยันรับสินค้าอัตโนมัติเมื่อครบ 5 นาทีแล้วลูกค้าไม่กดรับ
+// (A) ยืนยันรับสินค้าอัตโนมัติเมื่อครบ 5 นาทีแล้วลูกค้าไม่กดรับ + ลงบัญชีรายได้รายวัน
 // (B) โอนเงินค่าสินค้าเข้ากระเป๋าร้านค้าอัตโนมัติเมื่อถึงเวลาที่ตั้งกฎไว้หลังบ้าน
 function startDeliveryAutomationWorker(pgPool) {
   if (!pgPool || pgPool._deliveryWorkerStarted) return;
@@ -1156,7 +1250,7 @@ function startDeliveryAutomationWorker(pgPool) {
     try {
       // (A) Auto-accept งานที่ส่งถึงเกิน 5 นาที
       const dueJobs = await client.query(
-        `SELECT job_id FROM shipper_job_board
+        `SELECT job_id, ref_order_id FROM shipper_job_board
          WHERE status = 'DELIVERED_PENDING_CONFIRM'
            AND buyer_confirm_deadline_at IS NOT NULL
            AND buyer_confirm_deadline_at <= NOW()
@@ -1171,6 +1265,14 @@ function startDeliveryAutomationWorker(pgPool) {
             rating: 5,
             reviewNote: "ระบบยืนยันรับสินค้าอัตโนมัติ (ครบ 5 นาที)",
           });
+
+          if (row.ref_order_id && typeof recordOrderSettlementLedger === "function") {
+            await recordOrderSettlementLedger(client, {
+              orderId: row.ref_order_id,
+              jobId: row.job_id,
+            });
+          }
+
           await client.query("COMMIT");
         } catch {
           await client.query("ROLLBACK");
@@ -1230,6 +1332,18 @@ function startDeliveryAutomationWorker(pgPool) {
                  SET status = 'RELEASED', released_at = NOW(), wallet_tx_ref = $2
                  WHERE settlement_id = $1`,
                 [p.settlement_id, txRef]
+              );
+
+              // อัปเดตสถานะในตารางรายงานบัญชีรายวันให้ตรงกันว่าโอนเข้าร้านค้าแล้ว
+              await client.query(
+                `UPDATE order_settlement_ledger
+                 SET payout_status = 'COMPLETED',
+                     paid_out_at = NOW(),
+                     note = COALESCE(note, '') || ' • โอนเข้ากระเป๋าร้านค้าแล้ว (' || $2 || ')'
+                 WHERE order_id::text = $1::text
+                   AND entry_type = 'SHOP_PAYOUT_SCHEDULED'
+                   AND payout_status = 'PENDING_SCHEDULED'`,
+                [String(p.order_id), txRef]
               );
             }
           }
