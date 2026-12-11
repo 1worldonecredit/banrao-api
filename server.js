@@ -10823,13 +10823,7 @@ app.get('/api/villages/:villageId/leaders-line', async (req, res) => {
                     ELSE 3
                 END AS line_order
             FROM village_committees vc
-            LEFT JOIN user_accounts ua
-                ON ua.account_id = vc.account_id
-                OR (
-                    vc.account_id IS NULL
-                    AND COALESCE(vc.phone_number, '') <> ''
-                    AND ua.username_phone = vc.phone_number
-                )
+            LEFT JOIN user_accounts ua ON ua.account_id = vc.account_id
             LEFT JOIN user_profiles up ON up.profile_id = ua.profile_id
             WHERE vc.village_id::text = $1::text
             ORDER BY line_order ASC, vc.assigned_at ASC NULLS LAST
@@ -10846,8 +10840,8 @@ app.get('/api/villages/:villageId/leaders-line', async (req, res) => {
                 position_name: r.position_name,
                 committee_name: r.committee_name,
                 account_id: r.linked_account_id || null,
-                username_phone: r.username_phone || r.vc_json?.phone_number || null,
-                full_name: [r.first_name, r.last_name].filter(Boolean).join(' ') || r.vc_json?.full_name || null,
+                username_phone: r.username_phone || null,
+                full_name: [r.first_name, r.last_name].filter(Boolean).join(' ') || r.vc_json?.full_name || r.committee_name || null,
                 nickname: r.nickname || null,
                 has_account: hasAccount,
                 can_login: canLogin,
@@ -10869,7 +10863,6 @@ app.get('/api/villages/:villageId/leaders-line', async (req, res) => {
         client.release();
     }
 });
-
 
 // =========================================================================
 // 3. API ลงทะเบียนบัญชีให้ผู้ช่วยผู้ใหญ่บ้าน / บุคคลในผัง เพื่อ Login เข้าระบบ
