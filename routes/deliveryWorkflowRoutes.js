@@ -1738,7 +1738,6 @@ router.get("/merchant/delivery-dashboard/:shop_id", async (req, res) => {
     res.status(400).json({ success: false, message: err.message });
   }
 });
-
 // ==================== 2. เช็กสถานะรถสดตอนร้านกด "แพ็คสำเร็จ -> เรียกรถ" (ดึงทั้งรถพึงพอใจและรถในพื้นที่) ====================
 router.get("/merchant/riders-availability/:shop_id", async (req, res) => {
   const { shop_id } = req.params;
@@ -1756,76 +1755,120 @@ router.get("/merchant/riders-availability/:shop_id", async (req, res) => {
     const shopLat = Number(shop.lat);
     const shopLng = Number(shop.lng);
 
+    // 1. ดึงรายชื่อไรเดอร์ทั้งหมดแบบปลอดภัย (ใช้ to_jsonb ป้องกัน Error กรณีชื่อคอลัมน์ต่างกัน)
     const ridersRes = await pool.query(
-      `WITH shop_history AS (
-         SELECT
-           j.assigned_account_id::text AS account_id_txt,
-           COUNT(*) FILTER (WHERE j.status = 'COMPLETED')::int AS shop_completed_count,
-           COUNT(*) FILTER (WHERE j.status = 'COMPLETED' AND COALESCE(j.delivery_time_diff_minutes, 0) >= 0)::int AS shop_on_time_count,
-           ROUND(AVG(j.rating) FILTER (WHERE j.status = 'COMPLETED' AND j.rating IS NOT NULL), 2) AS customer_avg_rating
-         FROM shipper_job_board j
-         JOIN shop_orders o ON j.ref_order_id = o.order_id
-         WHERE o.shop_id::text = $1::text
-           AND j.assigned_account_id IS NOT NULL
-         GROUP BY j.assigned_account_id::text
-       )
-       SELECT
+      `SELECT
          sp.account_id,
-         sp.shipper_id,
-         COALESCE(spr.relation_type, 'NONE') AS relation_type,
-         spr.note AS preference_note,
-         COALESCE(sh.shop_completed_count, 0) AS shop_completed_count,
-         COALESCE(sh.shop_on_time_count, 0) AS shop_on_time_count,
-         sh.customer_avg_rating,
-         COALESCE(sp.full_name, 'ไรเดอร์บ้านเรา') AS shipper_name,
-         COALESCE(sp.phone, '') AS shipper_phone,
-         COALESCE(sp.shipper_code, '') AS shipper_code,
-         COALESCE(to_jsonb(sp)->>'license_plate', to_jsonb(sp)->>'vehicle_plate', '-') AS license_plate,
-         COALESCE(to_jsonb(sp)->>'vehicle_type', 'รถจักรยานยนต์') AS vehicle_type,
+         to_jsonb(sp)->>'shipper_id' AS shipper_id,
+         COALESCE(
+           NULLIF(to_jsonb(sp)->>'full_name', ''),
+           NULLIF(TRIM(CONCAT(COALESCE(to_jsonb(up)->>'first_name', ''), ' ', COALESCE(to_jsonb(up)->>'last_name', ''))), ''),
+           'ไรเดอร์บ้านเรา'
+         ) AS shipper_name,
+         COALESCE(NULLIF(to_jsonb(sp)->>'phone', ''), NULLIF(to_jsonb(ua)->>'username_phone', ''), '') AS shipper_phone,
+         COALESCE(to_jsonb(sp)->>'shipper_code', '') AS shipper_code,
+         COALESCE(
+           NULLIF(to_jsonb(sp)->>'license_plate', ''),
+           NULLIF(to_jsonb(sp)->>'vehicle_plate', ''),
+           '-'
+         ) AS license_plate,
+         COALESCE(NULLIF(to_jsonb(sp)->>'vehicle_type', ''), 'รถจักรยานยนต์') AS vehicle_type,
          COALESCE(
            NULLIF(to_jsonb(sp)->>'avatar_url', ''),
            NULLIF(to_jsonb(sp)->>'face_photo_url', ''),
            NULLIF(to_jsonb(up)->>'profile_image', ''),
+           NULLIF(to_jsonb(up)->>'profile_image_url', ''),
            NULLIF(to_jsonb(up)->>'avatar_url', ''),
            ''
          ) AS shipper_avatar,
-         COALESCE(to_jsonb(sp)->>'status', 'ACTIVE') AS profile_status,
+         COALESCE(NULLIF(to_jsonb(sp)->>'approval_status', ''), NULLIF(to_jsonb(sp)->>'status', ''), 'ACTIVE') AS profile_status,
          to_jsonb(sp)->>'is_online' AS is_online_raw,
          COALESCE(
-           (SELECT g.lat FROM shipper_job_gps_logs g WHERE g.account_id::text = sp.account_id::text ORDER BY g.recorded_at DESC LIMIT 1),
            NULLIF(to_jsonb(sp)->>'current_lat', '')::double precision,
            NULLIF(to_jsonb(sp)->>'lat', '')::double precision,
            NULLIF(to_jsonb(sp)->>'registered_lat', '')::double precision,
            NULLIF(to_jsonb(sp)->>'base_lat', '')::double precision
          ) AS rider_lat,
          COALESCE(
-           (SELECT g.lng FROM shipper_job_gps_logs g WHERE g.account_id::text = sp.account_id::text ORDER BY g.recorded_at DESC LIMIT 1),
            NULLIF(to_jsonb(sp)->>'current_lng', '')::double precision,
            NULLIF(to_jsonb(sp)->>'lng', '')::double precision,
            NULLIF(to_jsonb(sp)->>'registered_lng', '')::double precision,
            NULLIF(to_jsonb(sp)->>'base_lng', '')::double precision
-         ) AS rider_lng,
-         (
-           SELECT jb.job_no FROM shipper_job_board jb
-           WHERE jb.assigned_account_id::text = sp.account_id::text
-             AND jb.status IN ('ACCEPTED', 'MERCHANT_HANDED_OVER', 'PICKED_UP', 'DELIVERED_PENDING_CONFIRM')
-           LIMIT 1
-         ) AS active_busy_job_no
+         ) AS rider_lng
        FROM shipper_profiles sp
-       LEFT JOIN user_accounts ua ON ua.account_id = sp.account_id
-       LEFT JOIN user_profiles up ON up.profile_id = ua.profile_id
-       LEFT JOIN shop_history sh ON sh.account_id_txt = sp.account_id::text
-       LEFT JOIN shop_preferred_riders spr
-         ON spr.shop_id::text = $1::text
-        AND spr.shipper_account_id::text = sp.account_id::text
-        AND spr.status = 'ACTIVE'
-       WHERE sp.account_id IS NOT NULL
-         AND COALESCE(spr.relation_type, 'NONE') <> 'BLOCKED'`,
-      [String(shop_id)]
+       LEFT JOIN user_accounts ua ON ua.account_id::text = sp.account_id::text
+       LEFT JOIN user_profiles up ON up.profile_id::text = ua.profile_id::text
+       WHERE sp.account_id IS NOT NULL`
     );
+
+    // 2. ดึงประวัติการส่งให้ร้านนี้ (แยก try/catch กันพัง)
+    const historyMap = new Map();
+    try {
+      const histRes = await pool.query(
+        `SELECT
+           j.assigned_account_id::text AS account_id_txt,
+           COUNT(*) FILTER (WHERE j.status = 'COMPLETED')::int AS shop_completed_count,
+           COUNT(*) FILTER (
+             WHERE j.status = 'COMPLETED'
+               AND COALESCE(NULLIF(to_jsonb(j)->>'delivery_time_diff_minutes', '')::numeric, 0) >= 0
+           )::int AS shop_on_time_count,
+           ROUND(
+             AVG(NULLIF(to_jsonb(j)->>'rating', '')::numeric)
+               FILTER (WHERE j.status = 'COMPLETED' AND NULLIF(to_jsonb(j)->>'rating', '') IS NOT NULL),
+             2
+           ) AS customer_avg_rating
+         FROM shipper_job_board j
+         JOIN shop_orders o ON j.ref_order_id::text = o.order_id::text
+         WHERE o.shop_id::text = $1::text
+           AND j.assigned_account_id IS NOT NULL
+         GROUP BY j.assigned_account_id::text`,
+        [String(shop_id)]
+      );
+      histRes.rows.forEach((h) => historyMap.set(h.account_id_txt, h));
+    } catch {
+      // ignore if optional columns not ready
+    }
+
+    // 3. ดึงรายชื่อรถที่ร้านตั้งเป็นพึงพอใจ / บล็อก (แยก try/catch กันพัง)
+    const prefMap = new Map();
+    try {
+      const prefRes = await pool.query(
+        `SELECT shipper_account_id::text AS account_id_txt, relation_type, note
+         FROM shop_preferred_riders
+         WHERE shop_id::text = $1::text AND status = 'ACTIVE'`,
+        [String(shop_id)]
+      );
+      prefRes.rows.forEach((p) => prefMap.set(p.account_id_txt, p));
+    } catch {
+      // ignore if table not ready
+    }
+
+    // 4. เช็กว่าไรเดอร์คนไหนกำลังติดงานส่งของอยู่
+    const busyMap = new Map();
+    try {
+      const busyRes = await pool.query(
+        `SELECT assigned_account_id::text AS account_id_txt, job_no
+         FROM shipper_job_board
+         WHERE assigned_account_id IS NOT NULL
+           AND status IN ('ACCEPTED', 'MERCHANT_HANDED_OVER', 'PICKED_UP', 'DELIVERED_PENDING_CONFIRM')`
+      );
+      busyRes.rows.forEach((b) => busyMap.set(b.account_id_txt, b.job_no));
+    } catch {
+      // ignore
+    }
 
     const formatted = ridersRes.rows
       .map((r) => {
+        const accKey = String(r.account_id);
+        const pref = prefMap.get(accKey);
+        const hist = historyMap.get(accKey);
+        const busyJobNo = busyMap.get(accKey) || null;
+
+        const relationType = pref?.relation_type || "NONE";
+        const shopCompletedCount = Number(hist?.shop_completed_count || 0);
+        const shopOnTimeCount = Number(hist?.shop_on_time_count || 0);
+        const customerAvgRating = hist?.customer_avg_rating || null;
+
         let distanceKm = null;
         if (
           Number.isFinite(shopLat) &&
@@ -1863,19 +1906,25 @@ router.get("/merchant/riders-availability/:shop_id", async (req, res) => {
           availabilityStatus = "OFFLINE";
           availabilityLabel = "ไม่ออนไลน์ (ปิดรับงานชั่วคราว)";
           canCallDirect = false;
-        } else if (r.active_busy_job_no) {
+        } else if (busyJobNo) {
           availabilityStatus = "BUSY";
-          availabilityLabel = `ติดงานจัดส่งอยู่ (#${r.active_busy_job_no})`;
+          availabilityLabel = `ติดงานจัดส่งอยู่ (#${busyJobNo})`;
           canCallDirect = false;
         }
 
         const onTimePercent =
-          r.shop_completed_count > 0
-            ? Math.round((r.shop_on_time_count / r.shop_completed_count) * 100)
+          shopCompletedCount > 0
+            ? Math.round((shopOnTimeCount / shopCompletedCount) * 100)
             : 100;
 
         return {
           ...r,
+          relation_type: relationType,
+          preference_note: pref?.note || null,
+          shop_completed_count: shopCompletedCount,
+          shop_on_time_count: shopOnTimeCount,
+          customer_avg_rating: customerAvgRating,
+          active_busy_job_no: busyJobNo,
           distance_km: distanceKm,
           availability_status: availabilityStatus,
           availability_label: availabilityLabel,
@@ -1884,9 +1933,10 @@ router.get("/merchant/riders-availability/:shop_id", async (req, res) => {
         };
       })
       .filter((r) => {
+        if (r.relation_type === "BLOCKED") return false;
         if (r.relation_type === "PREFERRED" || r.shop_completed_count > 0) return true;
         if (r.distance_km === null) return true;
-        return r.distance_km <= 25;
+        return r.distance_km <= 30;
       });
 
     formatted.sort((a, b) => {
@@ -1904,6 +1954,7 @@ router.get("/merchant/riders-availability/:shop_id", async (req, res) => {
       riders: formatted,
     });
   } catch (err) {
+    console.error("riders-availability error:", err);
     res.status(400).json({ success: false, message: err.message });
   }
 });
