@@ -1783,17 +1783,21 @@ router.get("/merchant/riders-availability/:shop_id", async (req, res) => {
          ) AS shipper_avatar,
          COALESCE(NULLIF(to_jsonb(sp)->>'approval_status', ''), NULLIF(to_jsonb(sp)->>'status', ''), 'ACTIVE') AS profile_status,
          to_jsonb(sp)->>'is_online' AS is_online_raw,
-         COALESCE(
+        COALESCE(
            NULLIF(to_jsonb(sp)->>'current_lat', '')::double precision,
            NULLIF(to_jsonb(sp)->>'lat', '')::double precision,
            NULLIF(to_jsonb(sp)->>'registered_lat', '')::double precision,
-           NULLIF(to_jsonb(sp)->>'base_lat', '')::double precision
+           NULLIF(to_jsonb(sp)->>'base_lat', '')::double precision,
+           NULLIF(to_jsonb(up)->>'lat', '')::double precision,
+           NULLIF(to_jsonb(up)->>'address_lat', '')::double precision
          ) AS rider_lat,
          COALESCE(
            NULLIF(to_jsonb(sp)->>'current_lng', '')::double precision,
            NULLIF(to_jsonb(sp)->>'lng', '')::double precision,
            NULLIF(to_jsonb(sp)->>'registered_lng', '')::double precision,
-           NULLIF(to_jsonb(sp)->>'base_lng', '')::double precision
+           NULLIF(to_jsonb(sp)->>'base_lng', '')::double precision,
+           NULLIF(to_jsonb(up)->>'lng', '')::double precision,
+           NULLIF(to_jsonb(up)->>'address_lng', '')::double precision
          ) AS rider_lng
        FROM shipper_profiles sp
        LEFT JOIN user_accounts ua ON ua.account_id::text = sp.account_id::text
@@ -1898,13 +1902,9 @@ router.get("/merchant/riders-availability/:shop_id", async (req, res) => {
         let availabilityLabel = "ว่าง • พร้อมรับงาน";
         let canCallDirect = true;
 
-        if (["SUSPENDED", "INACTIVE", "EXPIRED", "REJECTED", "CLOSED"].includes(profStatus)) {
+       if (["SUSPENDED", "INACTIVE", "EXPIRED", "REJECTED", "CLOSED"].includes(profStatus)) {
           availabilityStatus = "CLOSED";
           availabilityLabel = "ปิดการรับงาน / พักสิทธิ์";
-          canCallDirect = false;
-        } else if (onlineFlag === "false" || onlineFlag === "0") {
-          availabilityStatus = "OFFLINE";
-          availabilityLabel = "ไม่ออนไลน์ (ปิดรับงานชั่วคราว)";
           canCallDirect = false;
         } else if (busyJobNo) {
           availabilityStatus = "BUSY";
