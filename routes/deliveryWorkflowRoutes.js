@@ -742,7 +742,7 @@ async function handleShipperDropoff(req, res) {
     if (jRes.rowCount === 0) throw new Error("ไม่พบงานของคุณ");
     const job = jRes.rows[0];
 
-    const effectiveMode = delivery_mode || job.buyer_delivery_mode || "HAND_TO_ME";
+   const effectiveMode = job.buyer_delivery_mode || "HAND_TO_ME";
     const expectedPin = String(
       job.j_json?.dropoff_verify_code || job.pickup_verify_code || ""
     ).trim();
@@ -874,7 +874,7 @@ router.post("/delivery/buyer/confirm", async (req, res) => {
       jobId: findRes.rows[0].job_id,
       confirmType: "BUYER_MANUAL",
       rating,
-      reviewNote,
+      reviewNote: review_note,
     });
 
     const settlement = await recordOrderSettlementLedger(client, {
