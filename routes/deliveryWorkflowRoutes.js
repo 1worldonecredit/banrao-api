@@ -1074,16 +1074,47 @@ router.get("/delivery/track/:order_id", async (req, res) => {
     );
     if (ordRes.rowCount === 0) return res.status(404).json({ success: false, message: "ไม่พบคำสั่งซื้อ" });
 
-    const jobRes = await pool.query(
+   const jobRes = await pool.query(
       `SELECT j.*,
-              sp.full_name AS shipper_name,
-              sp.phone AS shipper_phone,
-              COALESCE(to_jsonb(sp)->>'license_plate', to_jsonb(sp)->>'vehicle_plate') AS vehicle_plate,
-              COALESCE(to_jsonb(sp)->>'license_plate', to_jsonb(sp)->>'vehicle_plate') AS license_plate,
+              COALESCE(
+                NULLIF(to_jsonb(sp)->>'full_name', ''),
+                NULLIF(TRIM(CONCAT(COALESCE(to_jsonb(sup)->>'first_name', ''), ' ', COALESCE(to_jsonb(sup)->>'last_name', ''))), ''),
+                'ไรเดอร์บ้านเรา'
+              ) AS shipper_name,
+              COALESCE(NULLIF(to_jsonb(sp)->>'phone', ''), NULLIF(to_jsonb(sua)->>'username_phone', ''), '') AS shipper_phone,
+              COALESCE(to_jsonb(sp)->>'license_plate', to_jsonb(sp)->>'vehicle_plate', '-') AS vehicle_plate,
+              COALESCE(to_jsonb(sp)->>'license_plate', to_jsonb(sp)->>'vehicle_plate', '-') AS license_plate,
+              COALESCE(to_jsonb(sp)->>'vehicle_brand', '') AS vehicle_brand,
+              COALESCE(to_jsonb(sp)->>'vehicle_model', '') AS vehicle_model,
+              COALESCE(to_jsonb(sp)->>'vehicle_color', '') AS vehicle_color,
+              COALESCE(
+                NULLIF(to_jsonb(sp)->>'avatar_url', ''),
+                NULLIF(to_jsonb(sp)->>'face_photo_url', ''),
+                NULLIF(to_jsonb(sup)->>'profile_image', ''),
+                NULLIF(to_jsonb(sup)->>'profile_image_url', ''),
+                NULLIF(to_jsonb(sup)->>'avatar_url', ''),
+                ''
+              ) AS shipper_avatar_url,
+              COALESCE(
+                NULLIF(to_jsonb(sp)->>'face_photo_url', ''),
+                NULLIF(to_jsonb(sp)->>'avatar_url', ''),
+                NULLIF(to_jsonb(sup)->>'profile_image', ''),
+                ''
+              ) AS shipper_photo_url,
+              COALESCE(
+                NULLIF(to_jsonb(sp)->>'vehicle_photo_url', ''),
+                NULLIF(to_jsonb(sp)->>'car_photo_url', ''),
+                NULLIF(to_jsonb(sp)->>'bike_photo_url', ''),
+                ''
+              ) AS vehicle_photo_url,
               sm.shipper_total_deliveries, sm.shipper_on_time_count, sm.shipper_late_count,
               sm.shipper_rating_sum, sm.shipper_rating_count
        FROM shipper_job_board j
-       LEFT JOIN shipper_profiles sp ON j.assigned_shipper_id = sp.shipper_id
+       LEFT JOIN shipper_profiles sp
+         ON (j.assigned_account_id IS NOT NULL AND sp.account_id::text = j.assigned_account_id::text)
+         OR (j.assigned_shipper_id IS NOT NULL AND sp.shipper_id::text = j.assigned_shipper_id::text)
+       LEFT JOIN user_accounts sua ON sua.account_id::text = COALESCE(j.assigned_account_id::text, sp.account_id::text)
+       LEFT JOIN user_profiles sup ON sup.profile_id::text = sua.profile_id::text
        LEFT JOIN delivery_behavior_metrics sm ON j.assigned_account_id = sm.account_id
        WHERE j.ref_order_id::text = $1::text
        ORDER BY j.created_at DESC LIMIT 1`,
