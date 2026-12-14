@@ -2018,10 +2018,9 @@ router.post("/merchant/orders/:order_id/dispatch", async (req, res) => {
       if (
         ["SUSPENDED", "INACTIVE", "EXPIRED", "REJECTED", "CLOSED"].includes(
           String(prof.status).toUpperCase()
-        ) ||
-        String(prof.is_online).toLowerCase() === "false"
+        )
       ) {
-        throw new Error("ไรเดอร์ท่านนี้ไม่ออนไลน์หรือปิดการรับงานอยู่ กรุณาเลือกคันอื่น");
+        throw new Error("ไรเดอร์ท่านนี้ปิดการรับงานหรือถูกพักสิทธิ์อยู่ กรุณาเลือกคันอื่น");
       }
       targetRiderName = prof.full_name || "ไรเดอร์ประจำร้าน";
     }
