@@ -1738,6 +1738,46 @@ router.get("/merchant/delivery-dashboard/:shop_id", async (req, res) => {
     res.status(400).json({ success: false, message: err.message });
   }
 });
+
+
+// ==================== รับพิกัด GPS สดจากคนขับตอนเปิดหน้ารอรับงาน ====================
+router.post("/shipper/location/heartbeat", async (req, res) => {
+  const { account_id, lat, lng } = req.body || {};
+  const nLat = Number(lat);
+  const nLng = Number(lng);
+
+  if (!account_id || !Number.isFinite(nLat) || !Number.isFinite(nLng)) {
+    return res.status(400).json({ success: false, message: "ข้อมูลพิกัดไม่ครบถ้วน" });
+  }
+
+  const pool = getPool(req);
+  try {
+    // สร้างคอลัมน์เก็บพิกัดอัตโนมัติหากยังไม่มีในตาราง
+    await pool.query(`
+      ALTER TABLE shipper_profiles
+      ADD COLUMN IF NOT EXISTS current_lat DOUBLE PRECISION,
+      ADD COLUMN IF NOT EXISTS current_lng DOUBLE PRECISION,
+      ADD COLUMN IF NOT EXISTS is_online BOOLEAN DEFAULT true,
+      ADD COLUMN IF NOT EXISTS last_gps_at TIMESTAMPTZ
+    `);
+
+    await pool.query(
+      `UPDATE shipper_profiles
+       SET current_lat = $2,
+           current_lng = $3,
+           is_online = true,
+           last_gps_at = NOW()
+       WHERE account_id::text = $1::text`,
+      [String(account_id), nLat, nLng]
+    );
+
+    res.json({ success: true });
+  } catch (err) {
+    console.error("heartbeat error:", err);
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
+
 // ==================== 2. เช็กสถานะรถสดตอนร้านกด "แพ็คสำเร็จ -> เรียกรถ" (ดึงทั้งรถพึงพอใจและรถในพื้นที่) ====================
 router.get("/merchant/riders-availability/:shop_id", async (req, res) => {
   const { shop_id } = req.params;
