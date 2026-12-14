@@ -2130,14 +2130,16 @@ router.post("/merchant/orders/:order_id/dispatch", async (req, res) => {
            pickup_name, pickup_address, pickup_lat, pickup_lng,
            dropoff_name, dropoff_address, dropoff_lat, dropoff_lng,
            item_collateral_amount, shipper_net_earning, pickup_verify_code,
-           dispatch_mode, target_shipper_account_id, target_expires_at
+           dispatch_mode, target_shipper_account_id, target_expires_at,
+           customer_account_id
          ) VALUES (
            $1, $2::uuid, 'FOOD_DELIVERY', 'OPEN',
            $3, $4, $5, $6,
            $7, $8, $9, $10,
            $11, $12, $13,
            $14::text, NULLIF($15::text, '')::uuid,
-           CASE WHEN $14::text = 'PREFERRED_RIDER' THEN NOW() + INTERVAL '2 minutes' ELSE NULL END
+           CASE WHEN $14::text = 'PREFERRED_RIDER' THEN NOW() + INTERVAL '2 minutes' ELSE NULL END,
+           $16::uuid
          )
          RETURNING *`,
         [
@@ -2156,6 +2158,7 @@ router.post("/merchant/orders/:order_id/dispatch", async (req, res) => {
           verifyCode,
           normalizedMode,
           targetAccountParam,
+          String(order.buyer_account_id),
         ]
       );
       jobRow = ins.rows[0];
