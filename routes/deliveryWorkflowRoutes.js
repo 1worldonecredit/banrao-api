@@ -17,6 +17,7 @@ function calcDistanceMeters(lat1, lng1, lat2, lng2) {
   return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
+
 // ฟังก์ชันกลางสำหรับปิดงาน: โอนเงินคนขับทันที + ตั้งรอบจ่ายเงินร้านค้าตามกฎหลังบ้าน + บันทึกพฤติกรรม
 async function finalizeJobAndPayout(client, { jobId, confirmType, rating = null, reviewNote = null }) {
   const jRes = await client.query(
@@ -30,8 +31,8 @@ async function finalizeJobAndPayout(client, { jobId, confirmType, rating = null,
   const ordRes = await client.query(
     `SELECT o.*, s.owner_account_id, s.shop_name
      FROM shop_orders o
-     JOIN shops s ON o.shop_id = s.shop_id
-     WHERE o.order_id::text = $1::text FOR UPDATE`,
+     JOIN shops s ON o.shop_id::text = s.shop_id::text
+     WHERE o.order_id::text = $1::text FOR UPDATE OF o`,
     [String(job.ref_order_id)]
   );
   const order = ordRes.rows[0];
@@ -66,7 +67,7 @@ async function finalizeJobAndPayout(client, { jobId, confirmType, rating = null,
             wallet_id, account_id, tx_ref, tx_type, direction,
             amount, balance_before, balance_after,
             reference_type, reference_id, counterparty_name, description, status, created_by
-         ) VALUES ($1,$2,$3,'SHIPPER_INSTANT_PAYOUT','IN',$4,$5,$6,'SHIPPER_JOB',$7,'ระบบบ้านเรา Shipper',$8,'COMPLETED',$2)`,
+         ) VALUES ($1,$2,$3,'SHIPPER_INSTANT_PAYOUT','IN',$4,$5,$6,'SHIPPER_JOB',$7,'ระบบบ้านเรา Shipper',$8,'COMPLETED',$9)`,
         [
           String(w.wallet_id),
           String(job.assigned_account_id),
@@ -76,6 +77,7 @@ async function finalizeJobAndPayout(client, { jobId, confirmType, rating = null,
           balAfter,
           String(job.job_id),
           `รับเงินค่าส่ง ฿${earning} + คืนเงินประกัน ฿${collateral} งาน #${job.job_no}`,
+          String(job.assigned_account_id),
         ]
       );
     }
@@ -97,9 +99,9 @@ async function finalizeJobAndPayout(client, { jobId, confirmType, rating = null,
        ) VALUES (
           $1::uuid, $2::uuid, $3::uuid,
           $4, $5, $6, $7,
-          $8, $9,
-          CASE WHEN $9 = 0 THEN NOW()
-               ELSE (DATE_TRUNC('day', NOW() + ($9 || ' days')::interval) + ($10 || ' hours')::interval)
+          $8, $9::int,
+          CASE WHEN $9::int = 0 THEN NOW()
+               ELSE (DATE_TRUNC('day', NOW() + ($9::text || ' days')::interval) + ($10::text || ' hours')::interval)
           END,
           'PENDING_RELEASE'
        ) ON CONFLICT (order_id) DO NOTHING`,
@@ -113,7 +115,7 @@ async function finalizeJobAndPayout(client, { jobId, confirmType, rating = null,
         Number(order.affiliate_fee_amount || 0),
         merchantNet,
         delayDays,
-        String(payoutHour),
+        payoutHour,
       ]
     );
 
@@ -186,11 +188,13 @@ async function finalizeJobAndPayout(client, { jobId, confirmType, rating = null,
     [String(job.job_id), confirmType, validRating, reviewNote || null]
   );
 
-  await client.query(
-    `UPDATE shipper_profiles SET completed_jobs_count = COALESCE(completed_jobs_count, 0) + 1, updated_at = NOW()
-     WHERE shipper_id::text = $1::text`,
-    [String(job.assigned_shipper_id)]
-  );
+  if (job.assigned_shipper_id) {
+    await client.query(
+      `UPDATE shipper_profiles SET completed_jobs_count = COALESCE(completed_jobs_count, 0) + 1, updated_at = NOW()
+       WHERE shipper_id::text = $1::text`,
+      [String(job.assigned_shipper_id)]
+    );
+  }
 
   return upd.rows[0];
 }
@@ -263,10 +267,10 @@ router.post("/delivery/merchant/scan", async (req, res) => {
               m.shipper_rating_sum,
               m.shipper_rating_count
        FROM shipper_job_board j
-       LEFT JOIN shipper_profiles sp ON j.assigned_shipper_id = sp.shipper_id
-       LEFT JOIN user_accounts ua ON j.assigned_account_id = ua.account_id
-       LEFT JOIN user_profiles up ON ua.profile_id = up.profile_id
-       LEFT JOIN delivery_behavior_metrics m ON j.assigned_account_id = m.account_id
+       LEFT JOIN shipper_profiles sp ON j.assigned_shipper_id::text = sp.shipper_id::text
+       LEFT JOIN user_accounts ua ON j.assigned_account_id::text = ua.account_id::text
+       LEFT JOIN user_profiles up ON ua.profile_id::text = up.profile_id::text
+       LEFT JOIN delivery_behavior_metrics m ON j.assigned_account_id::text = m.account_id::text
        WHERE ($1::text IS NOT NULL AND j.job_id::text = $1::text)
           OR ($2::text IS NOT NULL AND j.pickup_verify_code = $2::text)
        LIMIT 1`,
@@ -283,7 +287,7 @@ router.post("/delivery/merchant/scan", async (req, res) => {
               bm.buyer_auto_accept_count,
               bm.buyer_late_reject_count
        FROM shop_orders o
-       LEFT JOIN delivery_behavior_metrics bm ON o.buyer_account_id = bm.account_id
+       LEFT JOIN delivery_behavior_metrics bm ON o.buyer_account_id::text = bm.account_id::text
        WHERE o.order_id::text = $1::text
        LIMIT 1`,
       [String(job.ref_order_id)]
@@ -347,8 +351,8 @@ router.post("/delivery/merchant/handover", async (req, res) => {
     );
     await client.query(
       `INSERT INTO shop_order_status_logs (order_id, from_status, to_status, actor_account_id, actor_role, note)
-       VALUES ($1::uuid, 'PREPARING', 'READY_FOR_PICKUP', $2::uuid, 'MERCHANT', 'ร้านค้าตรวจสอบคนขับและถ่ายรูปส่งมอบสินค้าให้ไรเดอร์แล้ว')`,
-      [String(job.ref_order_id), String(merchant_account_id)]
+       VALUES ($1::uuid, 'PREPARING', 'READY_FOR_PICKUP', NULLIF($2::text, '')::uuid, 'MERCHANT', 'ร้านค้าตรวจสอบคนขับและถ่ายรูปส่งมอบสินค้าให้ไรเดอร์แล้ว')`,
+      [String(job.ref_order_id), String(merchant_account_id || "")]
     );
 
     await client.query("COMMIT");
@@ -378,7 +382,7 @@ router.get("/delivery/shipper/pickup-details/:job_id", async (req, res) => {
     const ordRes = await pool.query(
       `SELECT o.*, to_jsonb(o) AS o_json, s.shop_name
        FROM shop_orders o
-       JOIN shops s ON o.shop_id = s.shop_id
+       JOIN shops s ON o.shop_id::text = s.shop_id::text
        WHERE o.order_id::text = $1::text
        LIMIT 1`,
       [String(job.ref_order_id)]
@@ -455,7 +459,6 @@ router.get("/delivery/shipper/pickup-details/:job_id", async (req, res) => {
     res.status(400).json({ success: false, message: err.message });
   }
 });
-
 // ==================== Helper: คำนวณรอบโอนเงินร้านค้า & บันทึกบัญชีแยกประเภท 4 ขั้นตอน ====================
 function computeNextShopPayoutTime(schedule) {
   const nowUtc = new Date();
@@ -547,6 +550,7 @@ async function recordOrderSettlementLedger(client, { orderId, jobId }) {
   const deliveryFeeRevenue = Number(Math.max(0, deliveryFee - shipperEarning).toFixed(2));
   const totalSystemRevenue = Number((shopGpRevenue + deliveryFeeRevenue).toFixed(2));
 
+  const safeJobId = job.job_id ? String(job.job_id) : null;
   const shipperAccountId = job.assigned_account_id ? String(job.assigned_account_id) : null;
   const shopId = order.shop_id ? String(order.shop_id) : null;
   const payoutTiming = computeNextShopPayoutTime(schedule);
@@ -558,7 +562,7 @@ async function recordOrderSettlementLedger(client, { orderId, jobId }) {
      VALUES ($1, $2, $3, $4, 'ESCROW_RELEASE_GROSS_IN', $5, $5, 'COMPLETED', NOW(), $6)`,
     [
       String(orderId),
-      String(job.job_id || ""),
+      safeJobId,
       shopId,
       shipperAccountId,
       grossOrderAmount,
@@ -573,7 +577,7 @@ async function recordOrderSettlementLedger(client, { orderId, jobId }) {
      VALUES ($1, $2, $3, $4, 'SHIPPER_INSTANT_PAYOUT', $5, $5, 'COMPLETED', NOW(), $6)`,
     [
       String(orderId),
-      String(job.job_id || ""),
+      safeJobId,
       shopId,
       shipperAccountId,
       totalShipperInstant,
@@ -588,7 +592,7 @@ async function recordOrderSettlementLedger(client, { orderId, jobId }) {
      VALUES ($1, $2, $3, $4, 'SHOP_PAYOUT_SCHEDULED', $5, $6, $7, $8, $9, $10, $11)`,
     [
       String(orderId),
-      String(job.job_id || ""),
+      safeJobId,
       shopId,
       shipperAccountId,
       foodSubtotal,
@@ -608,7 +612,7 @@ async function recordOrderSettlementLedger(client, { orderId, jobId }) {
      VALUES ($1, $2, $3, $4, 'SYSTEM_REVENUE_DAILY', $5, $6, $7, $8, 'COMPLETED', NOW(), $9)`,
     [
       String(orderId),
-      String(job.job_id || ""),
+      safeJobId,
       shopId,
       shipperAccountId,
       grossOrderAmount,
@@ -629,111 +633,6 @@ async function recordOrderSettlementLedger(client, { orderId, jobId }) {
   };
 }
 
-// 4. ไรเดอร์ตรวจรับสินค้าที่ร้าน (ติ๊กรายการครบ + เซลฟี่ยืนยัน) -> สร้าง Code ลับส่งให้ลูกค้า + เริ่มนับเวลาจัดส่ง
-router.post("/delivery/shipper/pickup-selfie", async (req, res) => {
-  const {
-    job_id,
-    account_id,
-    selfie_photo_url,
-    map_estimated_minutes,
-    checked_items = [],
-    pickup_overdue_minutes = 0,
-  } = req.body || {};
-  const pool = getPool(req);
-  const client = await pool.connect();
-  try {
-    if (!selfie_photo_url) throw new Error("กรุณาถ่ายรูปเซลฟี่คู่กับสินค้าก่อนออกเดินทาง");
-
-    await pool.query(`
-      ALTER TABLE shipper_job_board
-      ADD COLUMN IF NOT EXISTS dropoff_verify_code VARCHAR(16),
-      ADD COLUMN IF NOT EXISTS shipper_checked_items JSONB,
-      ADD COLUMN IF NOT EXISTS shipper_pickup_photo_url TEXT,
-      ADD COLUMN IF NOT EXISTS pickup_overdue_minutes INT DEFAULT 0
-    `);
-
-    await client.query("BEGIN");
-
-    const jRes = await client.query(
-      `SELECT j.*, to_jsonb(j) AS j_json, to_jsonb(o) AS o_json, o.order_id
-       FROM shipper_job_board j
-       LEFT JOIN shop_orders o ON j.ref_order_id::text = o.order_id::text
-       WHERE j.job_id::text = $1::text AND j.assigned_account_id::text = $2::text
-       FOR UPDATE OF j`,
-      [String(job_id), String(account_id)]
-    );
-    if (jRes.rowCount === 0) throw new Error("ไม่พบงานของคุณ");
-    const job = jRes.rows[0];
-
-    const baseMapMin = Math.max(
-      1,
-      Number(map_estimated_minutes || job.o_json?.estimated_travel_minutes || 10)
-    );
-    const totalAllowedMin = baseMapMin + 5;
-    const secretDeliveryCode =
-      String(job.j_json?.dropoff_verify_code || "").trim() ||
-      String(Math.floor(100000 + Math.random() * 900000));
-
-    const upd = await client.query(
-      `UPDATE shipper_job_board
-       SET status = 'PICKED_UP',
-           shipper_pickup_selfie = $2,
-           shipper_pickup_photo_url = $2,
-           shipper_checked_items = $3::jsonb,
-           pickup_overdue_minutes = $4,
-           dropoff_verify_code = $5,
-           shipper_pickup_at = NOW(),
-           delivery_deadline_at = NOW() + ($6 || ' minutes')::interval,
-           updated_at = NOW()
-       WHERE job_id::text = $1::text
-       RETURNING *`,
-      [
-        String(job_id),
-        String(selfie_photo_url),
-        JSON.stringify(Array.isArray(checked_items) ? checked_items : []),
-        Math.max(0, Number(pickup_overdue_minutes || 0)),
-        secretDeliveryCode,
-        String(totalAllowedMin),
-      ]
-    );
-
-    if (job.ref_order_id) {
-      await client.query(
-        `UPDATE shop_orders SET status = 'DELIVERING', updated_at = NOW() WHERE order_id::text = $1::text`,
-        [String(job.ref_order_id)]
-      );
-      const overdueNote =
-        Number(pickup_overdue_minutes) > 0
-          ? ` (ร้านเตรียมสินค้าเกินเวลา ${pickup_overdue_minutes} นาที)`
-          : " (รับตามกำหนดเวลา)";
-      await client.query(
-        `INSERT INTO shop_order_status_logs (order_id, from_status, to_status, actor_account_id, actor_role, note)
-         VALUES ($1::uuid, 'READY_FOR_PICKUP', 'DELIVERING', $2::uuid, 'SHIPPER', $3)`,
-        [
-          String(job.ref_order_id),
-          String(account_id),
-          `ไรเดอร์ตรวจรับสินค้าครบ ${Array.isArray(checked_items) ? checked_items.length : 0} รายการ + เซลฟี่ยืนยันแล้ว${overdueNote} • ส่งรหัสลับรับสินค้าให้ลูกค้าแล้ว`,
-        ]
-      );
-    }
-
-    await client.query("COMMIT");
-    res.json({
-      success: true,
-      message: `ตรวจรับสินค้าสำเร็จ! ส่งข้อมูลผู้ส่งและรหัสลับรับสินค้าให้ลูกค้าแล้ว (เวลาจัดส่ง ${totalAllowedMin} นาที)`,
-      job: upd.rows[0],
-      dropoff_verify_code: secretDeliveryCode,
-      total_allowed_minutes: totalAllowedMin,
-    });
-  } catch (err) {
-    await client.query("ROLLBACK");
-    res.status(400).json({ success: false, message: err.message });
-  } finally {
-    client.release();
-  }
-});
-
-// 5. บันทึกพิกัด GPS เรียลไทม์ระหว่างส่ง + ตรวจจับรถหยุดนิ่งผิดปกติ (หลักฐานเจตนาช้า)
 router.post("/delivery/shipper/location", async (req, res) => {
   const { job_id, account_id, lat, lng, speed_kmh = 0 } = req.body || {};
   const pool = getPool(req);
