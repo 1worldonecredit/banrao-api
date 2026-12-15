@@ -657,9 +657,9 @@ router.post("/delivery/shipper/pickup-selfie", async (req, res) => {
     const jRes = await client.query(
       `SELECT j.*, to_jsonb(j) AS j_json, to_jsonb(o) AS o_json, o.order_id
        FROM shipper_job_board j
-       LEFT JOIN shop_orders o ON j.ref_order_id = o.order_id
+       LEFT JOIN shop_orders o ON j.ref_order_id::text = o.order_id::text
        WHERE j.job_id::text = $1::text AND j.assigned_account_id::text = $2::text
-       FOR UPDATE`,
+       FOR UPDATE OF j`,
       [String(job_id), String(account_id)]
     );
     if (jRes.rowCount === 0) throw new Error("ไม่พบงานของคุณ");
