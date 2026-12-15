@@ -1113,12 +1113,12 @@ router.post("/delivery/buyer/reject-late", async (req, res) => {
         `UPDATE wallets SET balance = $1, locked_balance = $2, updated_at = NOW() WHERE wallet_id::text = $3::text`,
         [balAfter, newLocked, String(bw.wallet_id)]
       );
-      await client.query(
+     await client.query(
         `INSERT INTO wallet_transactions (
             wallet_id, account_id, tx_ref, tx_type, direction,
             amount, balance_before, balance_after,
             reference_type, reference_id, counterparty_name, description, status, created_by
-         ) VALUES ($1,$2,$3,'LATE_DELIVERY_REFUND','IN',$4,$5,$6,'SHOP_ORDER',$7,'ประกันส่งช้า Banrao',$8,'COMPLETED',$2)`,
+         ) VALUES ($1,$2,$3,'LATE_DELIVERY_REFUND','IN',$4,$5,$6,'SHOP_ORDER',$7,'ประกันส่งช้า Banrao',$8,'COMPLETED',$9)`,
         [
           String(bw.wallet_id),
           String(job.buyer_account_id),
@@ -1128,6 +1128,7 @@ router.post("/delivery/buyer/reject-late", async (req, res) => {
           balAfter,
           String(job.ref_order_id),
           `คืนเงินเต็มจำนวนกรณีส่งช้าเกิน 5 นาที ออเดอร์ #${job.order_no}`,
+          String(job.buyer_account_id),
         ]
       );
     }
@@ -1514,12 +1515,12 @@ function startDeliveryAutomationWorker(pgPool) {
                 `UPDATE wallets SET balance = $1, updated_at = NOW() WHERE wallet_id::text = $2::text`,
                 [balAfter, String(w.wallet_id)]
               );
-              await client.query(
+                  await client.query(
                 `INSERT INTO wallet_transactions (
                     wallet_id, account_id, tx_ref, tx_type, direction,
                     amount, balance_before, balance_after,
                     reference_type, reference_id, counterparty_name, description, status, created_by
-                 ) VALUES ($1,$2,$3,'MERCHANT_ORDER_SETTLEMENT','IN',$4,$5,$6,'SHOP_ORDER',$7,'ระบบชำระเงินร้านค้า Banrao',$8,'COMPLETED',$2)`,
+                 ) VALUES ($1,$2,$3,'MERCHANT_ORDER_SETTLEMENT','IN',$4,$5,$6,'SHOP_ORDER',$7,'ระบบชำระเงินร้านค้า Banrao',$8,'COMPLETED',$9)`,
                 [
                   String(w.wallet_id),
                   String(p.merchant_account_id),
@@ -1529,6 +1530,7 @@ function startDeliveryAutomationWorker(pgPool) {
                   balAfter,
                   String(p.order_id),
                   `โอนเงินค่าสินค้าสุทธิเข้ากระเป๋าร้านค้า (Settlement #${p.settlement_id})`,
+                  String(p.merchant_account_id),
                 ]
               );
               await client.query(
