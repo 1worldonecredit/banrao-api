@@ -1176,7 +1176,7 @@ router.post("/delivery/buyer/reject-late", async (req, res) => {
   }
 });
 
-// 10. ดูข้อมูลติดตามสถานะออเดอร์แบบเรียลไทม์ (ส่งรูปโปรไฟล์ลูกค้า + พิกัดสด + เปิดเผยรหัสรับสินค้าหลังไรเดอร์รับของที่ร้านเสร็จ)
+// 10. ดูข้อมูลติดตามสถานะออเดอร์แบบเรียลไทม์ (ส่งรูปโปรไฟล์ล่าสุดลูกค้า + คนขับ + พิกัดสด)
 router.get("/delivery/track/:order_id", async (req, res) => {
   const pool = getPool(req);
   try {
@@ -1184,8 +1184,8 @@ router.get("/delivery/track/:order_id", async (req, res) => {
       `SELECT o.*,
               s.shop_name, s.lat AS shop_lat, s.lng AS shop_lng,
               COALESCE(
+                NULLIF(TRIM(CONCAT(COALESCE(to_jsonb(bup)->>'first_name', ''), ' ', COALESCE(to_jsonb(bup)->>'last_name', ''))), ''),
                 NULLIF(to_jsonb(o)->>'buyer_name', ''),
-                NULLIF(TRIM(CONCAT(bup.first_name, ' ', bup.last_name)), ''),
                 'ลูกค้าบ้านเรา'
               ) AS buyer_name,
               COALESCE(
@@ -1195,15 +1195,18 @@ router.get("/delivery/track/:order_id", async (req, res) => {
               ) AS buyer_phone,
               COALESCE(
                 NULLIF(to_jsonb(bup)->>'profile_image', ''),
+                NULLIF(to_jsonb(bup)->>'profile_image_url', ''),
                 NULLIF(to_jsonb(bup)->>'avatar_url', ''),
+                NULLIF(to_jsonb(bup)->>'photo_url', ''),
+                NULLIF(to_jsonb(bua)->>'avatar_url', ''),
                 ''
               ) AS buyer_avatar,
               bm.buyer_total_orders, bm.buyer_leave_at_drop_count, bm.buyer_auto_accept_count
        FROM shop_orders o
        JOIN shops s ON o.shop_id = s.shop_id
-       LEFT JOIN user_accounts bua ON o.buyer_account_id = bua.account_id
-       LEFT JOIN user_profiles bup ON bua.profile_id = bup.profile_id
-       LEFT JOIN delivery_behavior_metrics bm ON o.buyer_account_id = bm.account_id
+       LEFT JOIN user_accounts bua ON o.buyer_account_id::text = bua.account_id::text
+       LEFT JOIN user_profiles bup ON bua.profile_id::text = bup.profile_id::text
+       LEFT JOIN delivery_behavior_metrics bm ON o.buyer_account_id::text = bm.account_id::text
        WHERE o.order_id::text = $1::text LIMIT 1`,
       [String(req.params.order_id)]
     );
@@ -1213,25 +1216,32 @@ router.get("/delivery/track/:order_id", async (req, res) => {
       `SELECT j.*,
               COALESCE(
                 NULLIF(to_jsonb(sp)->>'full_name', ''),
+                NULLIF(TRIM(CONCAT(COALESCE(to_jsonb(sp)->>'first_name', ''), ' ', COALESCE(to_jsonb(sp)->>'last_name', ''))), ''),
                 NULLIF(TRIM(CONCAT(COALESCE(to_jsonb(sup)->>'first_name', ''), ' ', COALESCE(to_jsonb(sup)->>'last_name', ''))), ''),
                 'ไรเดอร์บ้านเรา'
               ) AS shipper_name,
               COALESCE(NULLIF(to_jsonb(sp)->>'phone', ''), NULLIF(to_jsonb(sua)->>'username_phone', ''), '') AS shipper_phone,
-              COALESCE(to_jsonb(sp)->>'license_plate', to_jsonb(sp)->>'vehicle_plate', '-') AS vehicle_plate,
-              COALESCE(to_jsonb(sp)->>'license_plate', to_jsonb(sp)->>'vehicle_plate', '-') AS license_plate,
+              COALESCE(NULLIF(to_jsonb(sp)->>'license_plate', ''), NULLIF(to_jsonb(sp)->>'vehicle_plate', ''), '-') AS vehicle_plate,
+              COALESCE(NULLIF(to_jsonb(sp)->>'license_plate', ''), NULLIF(to_jsonb(sp)->>'vehicle_plate', ''), '-') AS license_plate,
               COALESCE(to_jsonb(sp)->>'vehicle_brand', '') AS vehicle_brand,
               COALESCE(to_jsonb(sp)->>'vehicle_model', '') AS vehicle_model,
               COALESCE(to_jsonb(sp)->>'vehicle_color', '') AS vehicle_color,
               COALESCE(
                 NULLIF(to_jsonb(sp)->>'avatar_url', ''),
                 NULLIF(to_jsonb(sp)->>'face_photo_url', ''),
+                NULLIF(to_jsonb(sp)->>'selfie_url', ''),
+                NULLIF(to_jsonb(sp)->>'profile_photo_url', ''),
                 NULLIF(to_jsonb(sup)->>'profile_image', ''),
                 NULLIF(to_jsonb(sup)->>'profile_image_url', ''),
                 NULLIF(to_jsonb(sup)->>'avatar_url', ''),
+                NULLIF(to_jsonb(sup)->>'photo_url', ''),
+                NULLIF(to_jsonb(j)->>'shipper_pickup_selfie', ''),
+                NULLIF(to_jsonb(sp)->>'vehicle_photo_url', ''),
                 ''
               ) AS shipper_avatar_url,
               COALESCE(
                 NULLIF(to_jsonb(sp)->>'face_photo_url', ''),
+                NULLIF(to_jsonb(sp)->>'selfie_url', ''),
                 NULLIF(to_jsonb(sp)->>'avatar_url', ''),
                 NULLIF(to_jsonb(sup)->>'profile_image', ''),
                 ''
@@ -1250,7 +1260,7 @@ router.get("/delivery/track/:order_id", async (req, res) => {
          OR (j.assigned_shipper_id IS NOT NULL AND sp.shipper_id::text = j.assigned_shipper_id::text)
        LEFT JOIN user_accounts sua ON sua.account_id::text = COALESCE(j.assigned_account_id::text, sp.account_id::text)
        LEFT JOIN user_profiles sup ON sup.profile_id::text = sua.profile_id::text
-       LEFT JOIN delivery_behavior_metrics sm ON j.assigned_account_id = sm.account_id
+       LEFT JOIN delivery_behavior_metrics sm ON j.assigned_account_id::text = sm.account_id::text
        WHERE j.ref_order_id::text = $1::text
        ORDER BY j.created_at DESC LIMIT 1`,
       [String(req.params.order_id)]
