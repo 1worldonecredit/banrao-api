@@ -194,6 +194,7 @@ async function finalizeJobAndPayout(client, { jobId, confirmType, rating = null,
 
   return upd.rows[0];
 }
+
 // 1. ไรเดอร์กด "ถึงร้านแล้ว" -> เปิด QR Code ให้ร้านสแกน
 router.post("/delivery/shipper/arrived-shop", async (req, res) => {
   const { job_id, account_id } = req.body || {};
@@ -359,6 +360,102 @@ router.post("/delivery/merchant/handover", async (req, res) => {
     client.release();
   }
 });
+
+// 3.5 ดึงข้อมูลตรวจรับสินค้าที่ร้านสำหรับไรเดอร์ (เลขคิว + เกินเวลาร้านกี่นาที + รายการสินค้า)
+router.get("/delivery/shipper/pickup-details/:job_id", async (req, res) => {
+  const { job_id } = req.params;
+  const pool = getPool(req);
+  try {
+    const jRes = await pool.query(
+      `SELECT * FROM shipper_job_board WHERE job_id::text = $1::text LIMIT 1`,
+      [String(job_id)]
+    );
+    if (jRes.rowCount === 0) {
+      return res.status(404).json({ success: false, message: "ไม่พบข้อมูลงานจัดส่ง" });
+    }
+    const job = jRes.rows[0];
+
+    const ordRes = await pool.query(
+      `SELECT o.*, to_jsonb(o) AS o_json, s.shop_name
+       FROM shop_orders o
+       JOIN shops s ON o.shop_id = s.shop_id
+       WHERE o.order_id::text = $1::text
+       LIMIT 1`,
+      [String(job.ref_order_id)]
+    );
+    const order = ordRes.rows[0] || {};
+    const oJson = order.o_json || {};
+
+    const itemsRes = await pool.query(
+      `SELECT order_item_id, item_id, item_name, unit_price, quantity, total_price
+       FROM shop_order_items
+       WHERE order_id::text = $1::text
+       ORDER BY order_item_id ASC`,
+      [String(job.ref_order_id)]
+    );
+
+    let feeCfg = {};
+    try {
+      const feeRes = await pool.query(
+        `SELECT * FROM sys_shop_fee_settings ORDER BY setting_id ASC LIMIT 1`
+      );
+      feeCfg = feeRes.rows[0] || {};
+    } catch {
+      feeCfg = {};
+    }
+
+    const allowedPrepMinutes = Math.max(
+      1,
+      Number(oJson.sla_prep_minutes || feeCfg.sla_prep_minutes || 15)
+    );
+
+    const baseTimeRaw = oJson.accepted_at || order.created_at || job.created_at;
+    const elapsedMinutes = baseTimeRaw
+      ? Math.max(0, Math.floor((Date.now() - new Date(baseTimeRaw).getTime()) / 60000))
+      : 0;
+    const overdueMinutes = Math.max(0, elapsedMinutes - allowedPrepMinutes);
+
+    let aheadQueueCount = 0;
+    const queueNum = oJson.queue_number != null ? Number(oJson.queue_number) : null;
+    if (order.shop_id && Number.isFinite(queueNum)) {
+      try {
+        const qRes = await pool.query(
+          `SELECT COUNT(*)::int AS ahead_cnt
+           FROM shop_orders
+           WHERE shop_id::text = $1::text
+             AND (created_at AT TIME ZONE 'Asia/Bangkok')::date = (NOW() AT TIME ZONE 'Asia/Bangkok')::date
+             AND NULLIF(to_jsonb(shop_orders)->>'queue_number', '')::int < $2
+             AND status IN ('PENDING', 'ACCEPTED', 'PREPARING')`,
+          [String(order.shop_id), queueNum]
+        );
+        aheadQueueCount = qRes.rows[0]?.ahead_cnt || 0;
+      } catch {
+        aheadQueueCount = 0;
+      }
+    }
+
+    res.json({
+      success: true,
+      job,
+      order,
+      items: itemsRes.rows,
+      queue_info: {
+        queue_number: queueNum,
+        ahead_count: aheadQueueCount,
+        is_in_queue_order: aheadQueueCount === 0,
+      },
+      prep_timing: {
+        allowed_prep_minutes: allowedPrepMinutes,
+        elapsed_minutes: elapsedMinutes,
+        overdue_minutes: overdueMinutes,
+        is_overdue: overdueMinutes > 0,
+      },
+    });
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
+
 // ==================== Helper: คำนวณรอบโอนเงินร้านค้า & บันทึกบัญชีแยกประเภท 4 ขั้นตอน ====================
 function computeNextShopPayoutTime(schedule) {
   const nowUtc = new Date();
@@ -531,89 +628,6 @@ async function recordOrderSettlementLedger(client, { orderId, jobId }) {
     totalSystemRevenue,
   };
 }
-// 3.5 ดึงข้อมูลตรวจรับสินค้าที่ร้านสำหรับไรเดอร์ (คิว + เกินเวลาร้านกี่นาที + รายการสินค้า)
-router.get("/delivery/shipper/pickup-details/:job_id", async (req, res) => {
-  const { job_id } = req.params;
-  const pool = getPool(req);
-  try {
-    const jRes = await pool.query(
-      `SELECT * FROM shipper_job_board WHERE job_id::text = $1::text LIMIT 1`,
-      [String(job_id)]
-    );
-    if (jRes.rowCount === 0) {
-      return res.status(404).json({ success: false, message: "ไม่พบข้อมูลงานจัดส่ง" });
-    }
-    const job = jRes.rows[0];
-
-    const ordRes = await pool.query(
-      `SELECT o.*, s.shop_name
-       FROM shop_orders o
-       JOIN shops s ON o.shop_id = s.shop_id
-       WHERE o.order_id::text = $1::text
-       LIMIT 1`,
-      [String(job.ref_order_id)]
-    );
-    const order = ordRes.rows[0] || {};
-
-    const itemsRes = await pool.query(
-      `SELECT order_item_id, item_id, item_name, unit_price, quantity, total_price
-       FROM shop_order_items
-       WHERE order_id::text = $1::text
-       ORDER BY order_item_id ASC`,
-      [String(job.ref_order_id)]
-    );
-
-    const feeRes = await pool.query(
-      `SELECT sla_prep_minutes, sla_pack_minutes FROM sys_shop_fee_settings ORDER BY setting_id ASC LIMIT 1`
-    );
-    const feeCfg = feeRes.rows[0] || {};
-    const allowedPrepMinutes = Math.max(
-      1,
-      Number(order.sla_prep_minutes || feeCfg.sla_prep_minutes || 15)
-    );
-
-    const baseTimeRaw = order.accepted_at || order.created_at || job.created_at;
-    const elapsedMinutes = baseTimeRaw
-      ? Math.max(0, Math.floor((Date.now() - new Date(baseTimeRaw).getTime()) / 60000))
-      : 0;
-    const overdueMinutes = Math.max(0, elapsedMinutes - allowedPrepMinutes);
-
-    // ตรวจสอบลำดับคิวของร้านในวันนี้
-    let aheadQueueCount = 0;
-    if (order.shop_id && order.queue_number != null) {
-      const qRes = await pool.query(
-        `SELECT COUNT(*)::int AS ahead_cnt
-         FROM shop_orders
-         WHERE shop_id::text = $1::text
-           AND (created_at AT TIME ZONE 'Asia/Bangkok')::date = (NOW() AT TIME ZONE 'Asia/Bangkok')::date
-           AND queue_number < $2
-           AND status IN ('PENDING', 'ACCEPTED', 'PREPARING')`,
-        [String(order.shop_id), Number(order.queue_number)]
-      );
-      aheadQueueCount = qRes.rows[0]?.ahead_cnt || 0;
-    }
-
-    res.json({
-      success: true,
-      job,
-      order,
-      items: itemsRes.rows,
-      queue_info: {
-        queue_number: order.queue_number || null,
-        ahead_count: aheadQueueCount,
-        is_in_queue_order: aheadQueueCount === 0,
-      },
-      prep_timing: {
-        allowed_prep_minutes: allowedPrepMinutes,
-        elapsed_minutes: elapsedMinutes,
-        overdue_minutes: overdueMinutes,
-        is_overdue: overdueMinutes > 0,
-      },
-    });
-  } catch (err) {
-    res.status(400).json({ success: false, message: err.message });
-  }
-});
 
 // 4. ไรเดอร์ตรวจรับสินค้าที่ร้าน (ติ๊กรายการครบ + เซลฟี่ยืนยัน) -> สร้าง Code ลับส่งให้ลูกค้า + เริ่มนับเวลาจัดส่ง
 router.post("/delivery/shipper/pickup-selfie", async (req, res) => {
@@ -641,7 +655,7 @@ router.post("/delivery/shipper/pickup-selfie", async (req, res) => {
     await client.query("BEGIN");
 
     const jRes = await client.query(
-      `SELECT j.*, to_jsonb(j) AS j_json, o.estimated_travel_minutes, o.order_id, o.queue_number
+      `SELECT j.*, to_jsonb(j) AS j_json, to_jsonb(o) AS o_json, o.order_id
        FROM shipper_job_board j
        LEFT JOIN shop_orders o ON j.ref_order_id = o.order_id
        WHERE j.job_id::text = $1::text AND j.assigned_account_id::text = $2::text
@@ -651,7 +665,10 @@ router.post("/delivery/shipper/pickup-selfie", async (req, res) => {
     if (jRes.rowCount === 0) throw new Error("ไม่พบงานของคุณ");
     const job = jRes.rows[0];
 
-    const baseMapMin = Math.max(1, Number(map_estimated_minutes || job.estimated_travel_minutes || 10));
+    const baseMapMin = Math.max(
+      1,
+      Number(map_estimated_minutes || job.o_json?.estimated_travel_minutes || 10)
+    );
     const totalAllowedMin = baseMapMin + 5;
     const secretDeliveryCode =
       String(job.j_json?.dropoff_verify_code || "").trim() ||
@@ -695,7 +712,7 @@ router.post("/delivery/shipper/pickup-selfie", async (req, res) => {
         [
           String(job.ref_order_id),
           String(account_id),
-          `ไรเดอร์ตรวจรับสินค้าครบ ${Array.isArray(checked_items) ? checked_items.length : 0} รายการ + เซลฟี่ยืนยันแล้ว${overdueNote} • ส่งรหัสลับให้ลูกค้าแล้ว`,
+          `ไรเดอร์ตรวจรับสินค้าครบ ${Array.isArray(checked_items) ? checked_items.length : 0} รายการ + เซลฟี่ยืนยันแล้ว${overdueNote} • ส่งรหัสลับรับสินค้าให้ลูกค้าแล้ว`,
         ]
       );
     }
@@ -703,7 +720,7 @@ router.post("/delivery/shipper/pickup-selfie", async (req, res) => {
     await client.query("COMMIT");
     res.json({
       success: true,
-      message: `ตรวจรับสินค้าเรียบร้อย! ส่งรหัสลับรับสินค้าให้ลูกค้าแล้ว (เวลาจัดส่ง ${totalAllowedMin} นาที)`,
+      message: `ตรวจรับสินค้าสำเร็จ! ส่งข้อมูลผู้ส่งและรหัสลับรับสินค้าให้ลูกค้าแล้ว (เวลาจัดส่ง ${totalAllowedMin} นาที)`,
       job: upd.rows[0],
       dropoff_verify_code: secretDeliveryCode,
       total_allowed_minutes: totalAllowedMin,
@@ -860,7 +877,7 @@ async function handleShipperDropoff(req, res) {
     if (jRes.rowCount === 0) throw new Error("ไม่พบงานของคุณ");
     const job = jRes.rows[0];
 
-   const effectiveMode = job.buyer_delivery_mode || "HAND_TO_ME";
+    const effectiveMode = job.buyer_delivery_mode || "HAND_TO_ME";
     const expectedPin = String(
       job.j_json?.dropoff_verify_code || job.pickup_verify_code || ""
     ).trim();
@@ -1159,7 +1176,7 @@ router.post("/delivery/buyer/reject-late", async (req, res) => {
   }
 });
 
-// 10. ดูข้อมูลติดตามสถานะออเดอร์แบบเรียลไทม์ (ส่งรูปโปรไฟล์ลูกค้า + พิกัดสดให้แผนที่ไรเดอร์ด้วย)
+// 10. ดูข้อมูลติดตามสถานะออเดอร์แบบเรียลไทม์ (ส่งรูปโปรไฟล์ลูกค้า + พิกัดสด + เปิดเผยรหัสรับสินค้าหลังไรเดอร์รับของที่ร้านเสร็จ)
 router.get("/delivery/track/:order_id", async (req, res) => {
   const pool = getPool(req);
   try {
@@ -1192,7 +1209,7 @@ router.get("/delivery/track/:order_id", async (req, res) => {
     );
     if (ordRes.rowCount === 0) return res.status(404).json({ success: false, message: "ไม่พบคำสั่งซื้อ" });
 
-   const jobRes = await pool.query(
+    const jobRes = await pool.query(
       `SELECT j.*,
               COALESCE(
                 NULLIF(to_jsonb(sp)->>'full_name', ''),
@@ -1240,25 +1257,52 @@ router.get("/delivery/track/:order_id", async (req, res) => {
     );
 
     let latestGps = null;
-    if (jobRes.rowCount > 0) {
+    let safeJob = jobRes.rows[0] || null;
+    if (safeJob) {
       const gpsRes = await pool.query(
         `SELECT lat, lng, speed_kmh, recorded_at FROM shipper_job_gps_logs
          WHERE job_id::text = $1::text ORDER BY recorded_at DESC LIMIT 1`,
-        [String(jobRes.rows[0].job_id)]
+        [String(safeJob.job_id)]
       );
       latestGps = gpsRes.rows[0] || null;
+
+      // ส่งรหัสลับรับสินค้า 6 หลักให้ลูกค้าเห็นเมื่อไรเดอร์ตรวจรับสินค้าที่ร้านเรียบร้อยแล้วเท่านั้น
+      const isPickedUpFromShop = ["PICKED_UP", "DELIVERED_PENDING_CONFIRM", "COMPLETED"].includes(
+        String(safeJob.status || "")
+      );
+      if (!isPickedUpFromShop) {
+        safeJob = {
+          ...safeJob,
+          dropoff_verify_code: null,
+          pickup_verify_code: null,
+        };
+      }
+    }
+
+    let orderItems = [];
+    try {
+      const itemsRes = await pool.query(
+        `SELECT order_item_id, item_id, item_name, unit_price, quantity, total_price
+         FROM shop_order_items WHERE order_id::text = $1::text`,
+        [String(req.params.order_id)]
+      );
+      orderItems = itemsRes.rows;
+    } catch {
+      orderItems = [];
     }
 
     res.json({
       success: true,
       order: ordRes.rows[0],
-      job: jobRes.rows[0] || null,
+      items: orderItems,
+      job: safeJob,
       latest_gps: latestGps,
     });
   } catch (err) {
     res.status(400).json({ success: false, message: err.message });
   }
 });
+
 // 11. รายงานสรุปรายได้ระบบ การกระจายเงินแยกวันต่อวัน + รายการย่อยรายออเดอร์ (เวลาไทย Asia/Bangkok)
 router.get("/admin/finance/daily-revenue", async (req, res) => {
   const { start_date, end_date, shop_id } = req.query || {};
@@ -1387,6 +1431,7 @@ router.post("/admin/finance/payout-schedules", async (req, res) => {
     res.status(400).json({ success: false, message: err.message });
   }
 });
+
 // ตัวทำงานอัตโนมัติทุก 30 วินาที:
 // (A) ยืนยันรับสินค้าอัตโนมัติเมื่อครบ 5 นาทีแล้วลูกค้าไม่กดรับ + ลงบัญชีรายได้รายวัน
 // (B) โอนเงินค่าสินค้าเข้ากระเป๋าร้านค้าอัตโนมัติเมื่อถึงเวลาที่ตั้งกฎไว้หลังบ้าน
@@ -1508,9 +1553,6 @@ function startDeliveryAutomationWorker(pgPool) {
     }
   }, 30000);
 }
-
-
-
 
 // ==================== ร้านค้ากด "ตั้งเป็นไรเดอร์ประจำร้าน" / "ยกเลิก" / "งดรับงาน" (Append-only Toggle) ====================
 router.post("/merchant/preferred-rider", async (req, res) => {
@@ -1888,7 +1930,6 @@ router.get("/merchant/delivery-dashboard/:shop_id", async (req, res) => {
   }
 });
 
-
 // ==================== รับพิกัด GPS สดจากคนขับตอนเปิดหน้ารอรับงาน ====================
 router.post("/shipper/location/heartbeat", async (req, res) => {
   const { account_id, lat, lng } = req.body || {};
@@ -1972,7 +2013,7 @@ router.get("/merchant/riders-availability/:shop_id", async (req, res) => {
          ) AS shipper_avatar,
          COALESCE(NULLIF(to_jsonb(sp)->>'approval_status', ''), NULLIF(to_jsonb(sp)->>'status', ''), 'ACTIVE') AS profile_status,
          to_jsonb(sp)->>'is_online' AS is_online_raw,
-        COALESCE(
+         COALESCE(
            NULLIF(to_jsonb(sp)->>'current_lat', '')::double precision,
            NULLIF(to_jsonb(sp)->>'lat', '')::double precision,
            NULLIF(to_jsonb(sp)->>'registered_lat', '')::double precision,
@@ -2085,13 +2126,12 @@ router.get("/merchant/riders-availability/:shop_id", async (req, res) => {
         }
 
         const profStatus = String(r.profile_status || "ACTIVE").toUpperCase();
-        const onlineFlag = String(r.is_online_raw ?? "true").toLowerCase();
 
         let availabilityStatus = "AVAILABLE";
         let availabilityLabel = "ว่าง • พร้อมรับงาน";
         let canCallDirect = true;
 
-       if (["SUSPENDED", "INACTIVE", "EXPIRED", "REJECTED", "CLOSED"].includes(profStatus)) {
+        if (["SUSPENDED", "INACTIVE", "EXPIRED", "REJECTED", "CLOSED"].includes(profStatus)) {
           availabilityStatus = "CLOSED";
           availabilityLabel = "ปิดการรับงาน / พักสิทธิ์";
           canCallDirect = false;
@@ -2273,7 +2313,7 @@ router.post("/merchant/orders/:order_id/dispatch", async (req, res) => {
       const verifyCode = String(Math.floor(100000 + Math.random() * 900000));
       const collateral = Number(order.subtotal_amount || 0);
       const netEarning = Number(order.delivery_fee || 0);
-       const ins = await client.query(
+      const ins = await client.query(
         `INSERT INTO shipper_job_board (
            job_no, ref_order_id, job_category, status,
            pickup_name, pickup_address, pickup_lat, pickup_lng,
