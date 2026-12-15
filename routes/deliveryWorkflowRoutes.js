@@ -37,7 +37,7 @@ async function finalizeJobAndPayout(client, { jobId, confirmType, rating = null,
   );
   const order = ordRes.rows[0];
 
-  // 1) โอนเงินค่าส่ง + คืนเงินประกันสินค้าเข้า Banrao Wallet ของคนขับทันที
+  // 1) แยกโอนเงินเข้า Banrao Wallet ของคนขับเป็น 2 รายการชัดเจน (1. คืนเงินประกันสินค้า / 2. รายได้ค่าจัดส่งสุทธิ)
   const collateral = job.collateral_status === "LOCKED" ? Number(job.item_collateral_amount || 0) : 0;
   const earning = Number(job.shipper_net_earning || 0);
   const totalRiderCredit = Number((collateral + earning).toFixed(2));
@@ -53,32 +53,64 @@ async function finalizeJobAndPayout(client, { jobId, confirmType, rating = null,
     );
     if (wRes.rowCount > 0) {
       const w = wRes.rows[0];
-      const balBefore = Number(w.balance || 0);
-      const balAfter = Number((balBefore + totalRiderCredit).toFixed(2));
+      let runningBalance = Number(w.balance || 0);
       const newLocked = Math.max(0, Number((Number(w.locked_balance || 0) - collateral).toFixed(2)));
-      const txRef = `JOB-PAID-${job.job_no}`;
+
+      // รายการที่ 1: คืนเงินประกันสินค้าที่กันวงเงินไว้ตอนรับงาน
+      if (collateral > 0) {
+        const balBeforeCol = runningBalance;
+        const balAfterCol = Number((balBeforeCol + collateral).toFixed(2));
+        runningBalance = balAfterCol;
+
+        await client.query(
+          `INSERT INTO wallet_transactions (
+              wallet_id, account_id, tx_ref, tx_type, direction,
+              amount, balance_before, balance_after,
+              reference_type, reference_id, counterparty_name, description, status, created_by
+           ) VALUES ($1,$2,$3,'SHIPPER_COLLATERAL_REFUND','IN',$4,$5,$6,'SHIPPER_JOB',$7,'ระบบประกันสินค้าบ้านเรา',$8,'COMPLETED',$9)`,
+          [
+            String(w.wallet_id),
+            String(job.assigned_account_id),
+            `COL-UNLOCK-${job.job_no}`,
+            collateral,
+            balBeforeCol,
+            balAfterCol,
+            String(job.job_id),
+            `คืนเงินประกันสินค้า งาน #${job.job_no}`,
+            String(job.assigned_account_id),
+          ]
+        );
+      }
+
+      // รายการที่ 2: โอนรายได้ค่าจัดส่งสุทธิ
+      if (earning > 0) {
+        const balBeforeEarn = runningBalance;
+        const balAfterEarn = Number((balBeforeEarn + earning).toFixed(2));
+        runningBalance = balAfterEarn;
+
+        await client.query(
+          `INSERT INTO wallet_transactions (
+              wallet_id, account_id, tx_ref, tx_type, direction,
+              amount, balance_before, balance_after,
+              reference_type, reference_id, counterparty_name, description, status, created_by
+           ) VALUES ($1,$2,$3,'SHIPPER_DELIVERY_EARNING','IN',$4,$5,$6,'SHIPPER_JOB',$7,'ระบบบ้านเรา Shipper',$8,'COMPLETED',$9)`,
+          [
+            String(w.wallet_id),
+            String(job.assigned_account_id),
+            `JOB-EARN-${job.job_no}`,
+            earning,
+            balBeforeEarn,
+            balAfterEarn,
+            String(job.job_id),
+            `รายได้ค่าจัดส่งสุทธิ งาน #${job.job_no}`,
+            String(job.assigned_account_id),
+          ]
+        );
+      }
 
       await client.query(
         `UPDATE wallets SET balance = $1, locked_balance = $2, updated_at = NOW() WHERE wallet_id::text = $3::text`,
-        [balAfter, newLocked, String(w.wallet_id)]
-      );
-      await client.query(
-        `INSERT INTO wallet_transactions (
-            wallet_id, account_id, tx_ref, tx_type, direction,
-            amount, balance_before, balance_after,
-            reference_type, reference_id, counterparty_name, description, status, created_by
-         ) VALUES ($1,$2,$3,'SHIPPER_INSTANT_PAYOUT','IN',$4,$5,$6,'SHIPPER_JOB',$7,'ระบบบ้านเรา Shipper',$8,'COMPLETED',$9)`,
-        [
-          String(w.wallet_id),
-          String(job.assigned_account_id),
-          txRef,
-          totalRiderCredit,
-          balBefore,
-          balAfter,
-          String(job.job_id),
-          `รับเงินค่าส่ง ฿${earning} + คืนเงินประกัน ฿${collateral} งาน #${job.job_no}`,
-          String(job.assigned_account_id),
-        ]
+        [runningBalance, newLocked, String(w.wallet_id)]
       );
     }
   }
