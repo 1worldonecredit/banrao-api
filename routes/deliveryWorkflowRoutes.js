@@ -531,18 +531,117 @@ async function recordOrderSettlementLedger(client, { orderId, jobId }) {
     totalSystemRevenue,
   };
 }
+// 3.5 ดึงข้อมูลตรวจรับสินค้าที่ร้านสำหรับไรเดอร์ (คิว + เกินเวลาร้านกี่นาที + รายการสินค้า)
+router.get("/delivery/shipper/pickup-details/:job_id", async (req, res) => {
+  const { job_id } = req.params;
+  const pool = getPool(req);
+  try {
+    const jRes = await pool.query(
+      `SELECT * FROM shipper_job_board WHERE job_id::text = $1::text LIMIT 1`,
+      [String(job_id)]
+    );
+    if (jRes.rowCount === 0) {
+      return res.status(404).json({ success: false, message: "ไม่พบข้อมูลงานจัดส่ง" });
+    }
+    const job = jRes.rows[0];
 
-// 4. ไรเดอร์กดรับออเดอร์ -> เซลฟี่ตัวเองพร้อมสินค้า + เริ่มนับถอยหลัง (เวลาแผนที่ + 5 นาที) + แจ้งลูกค้า
+    const ordRes = await pool.query(
+      `SELECT o.*, s.shop_name
+       FROM shop_orders o
+       JOIN shops s ON o.shop_id = s.shop_id
+       WHERE o.order_id::text = $1::text
+       LIMIT 1`,
+      [String(job.ref_order_id)]
+    );
+    const order = ordRes.rows[0] || {};
+
+    const itemsRes = await pool.query(
+      `SELECT order_item_id, item_id, item_name, unit_price, quantity, total_price
+       FROM shop_order_items
+       WHERE order_id::text = $1::text
+       ORDER BY order_item_id ASC`,
+      [String(job.ref_order_id)]
+    );
+
+    const feeRes = await pool.query(
+      `SELECT sla_prep_minutes, sla_pack_minutes FROM sys_shop_fee_settings ORDER BY setting_id ASC LIMIT 1`
+    );
+    const feeCfg = feeRes.rows[0] || {};
+    const allowedPrepMinutes = Math.max(
+      1,
+      Number(order.sla_prep_minutes || feeCfg.sla_prep_minutes || 15)
+    );
+
+    const baseTimeRaw = order.accepted_at || order.created_at || job.created_at;
+    const elapsedMinutes = baseTimeRaw
+      ? Math.max(0, Math.floor((Date.now() - new Date(baseTimeRaw).getTime()) / 60000))
+      : 0;
+    const overdueMinutes = Math.max(0, elapsedMinutes - allowedPrepMinutes);
+
+    // ตรวจสอบลำดับคิวของร้านในวันนี้
+    let aheadQueueCount = 0;
+    if (order.shop_id && order.queue_number != null) {
+      const qRes = await pool.query(
+        `SELECT COUNT(*)::int AS ahead_cnt
+         FROM shop_orders
+         WHERE shop_id::text = $1::text
+           AND (created_at AT TIME ZONE 'Asia/Bangkok')::date = (NOW() AT TIME ZONE 'Asia/Bangkok')::date
+           AND queue_number < $2
+           AND status IN ('PENDING', 'ACCEPTED', 'PREPARING')`,
+        [String(order.shop_id), Number(order.queue_number)]
+      );
+      aheadQueueCount = qRes.rows[0]?.ahead_cnt || 0;
+    }
+
+    res.json({
+      success: true,
+      job,
+      order,
+      items: itemsRes.rows,
+      queue_info: {
+        queue_number: order.queue_number || null,
+        ahead_count: aheadQueueCount,
+        is_in_queue_order: aheadQueueCount === 0,
+      },
+      prep_timing: {
+        allowed_prep_minutes: allowedPrepMinutes,
+        elapsed_minutes: elapsedMinutes,
+        overdue_minutes: overdueMinutes,
+        is_overdue: overdueMinutes > 0,
+      },
+    });
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+});
+
+// 4. ไรเดอร์ตรวจรับสินค้าที่ร้าน (ติ๊กรายการครบ + เซลฟี่ยืนยัน) -> สร้าง Code ลับส่งให้ลูกค้า + เริ่มนับเวลาจัดส่ง
 router.post("/delivery/shipper/pickup-selfie", async (req, res) => {
-  const { job_id, account_id, selfie_photo_url, map_estimated_minutes } = req.body || {};
+  const {
+    job_id,
+    account_id,
+    selfie_photo_url,
+    map_estimated_minutes,
+    checked_items = [],
+    pickup_overdue_minutes = 0,
+  } = req.body || {};
   const pool = getPool(req);
   const client = await pool.connect();
   try {
     if (!selfie_photo_url) throw new Error("กรุณาถ่ายรูปเซลฟี่คู่กับสินค้าก่อนออกเดินทาง");
+
+    await pool.query(`
+      ALTER TABLE shipper_job_board
+      ADD COLUMN IF NOT EXISTS dropoff_verify_code VARCHAR(16),
+      ADD COLUMN IF NOT EXISTS shipper_checked_items JSONB,
+      ADD COLUMN IF NOT EXISTS shipper_pickup_photo_url TEXT,
+      ADD COLUMN IF NOT EXISTS pickup_overdue_minutes INT DEFAULT 0
+    `);
+
     await client.query("BEGIN");
 
     const jRes = await client.query(
-      `SELECT j.*, o.estimated_travel_minutes, o.order_id
+      `SELECT j.*, to_jsonb(j) AS j_json, o.estimated_travel_minutes, o.order_id, o.queue_number
        FROM shipper_job_board j
        LEFT JOIN shop_orders o ON j.ref_order_id = o.order_id
        WHERE j.job_id::text = $1::text AND j.assigned_account_id::text = $2::text
@@ -554,17 +653,31 @@ router.post("/delivery/shipper/pickup-selfie", async (req, res) => {
 
     const baseMapMin = Math.max(1, Number(map_estimated_minutes || job.estimated_travel_minutes || 10));
     const totalAllowedMin = baseMapMin + 5;
+    const secretDeliveryCode =
+      String(job.j_json?.dropoff_verify_code || "").trim() ||
+      String(Math.floor(100000 + Math.random() * 900000));
 
     const upd = await client.query(
       `UPDATE shipper_job_board
        SET status = 'PICKED_UP',
            shipper_pickup_selfie = $2,
+           shipper_pickup_photo_url = $2,
+           shipper_checked_items = $3::jsonb,
+           pickup_overdue_minutes = $4,
+           dropoff_verify_code = $5,
            shipper_pickup_at = NOW(),
-           delivery_deadline_at = NOW() + ($3 || ' minutes')::interval,
+           delivery_deadline_at = NOW() + ($6 || ' minutes')::interval,
            updated_at = NOW()
        WHERE job_id::text = $1::text
        RETURNING *`,
-      [String(job_id), String(selfie_photo_url), String(totalAllowedMin)]
+      [
+        String(job_id),
+        String(selfie_photo_url),
+        JSON.stringify(Array.isArray(checked_items) ? checked_items : []),
+        Math.max(0, Number(pickup_overdue_minutes || 0)),
+        secretDeliveryCode,
+        String(totalAllowedMin),
+      ]
     );
 
     if (job.ref_order_id) {
@@ -572,13 +685,17 @@ router.post("/delivery/shipper/pickup-selfie", async (req, res) => {
         `UPDATE shop_orders SET status = 'DELIVERING', updated_at = NOW() WHERE order_id::text = $1::text`,
         [String(job.ref_order_id)]
       );
+      const overdueNote =
+        Number(pickup_overdue_minutes) > 0
+          ? ` (ร้านเตรียมสินค้าเกินเวลา ${pickup_overdue_minutes} นาที)`
+          : " (รับตามกำหนดเวลา)";
       await client.query(
         `INSERT INTO shop_order_status_logs (order_id, from_status, to_status, actor_account_id, actor_role, note)
          VALUES ($1::uuid, 'READY_FOR_PICKUP', 'DELIVERING', $2::uuid, 'SHIPPER', $3)`,
         [
           String(job.ref_order_id),
           String(account_id),
-          `ไรเดอร์รับสินค้าและเซลฟี่ยืนยันแล้ว กำหนดส่งภายใน ${totalAllowedMin} นาที`,
+          `ไรเดอร์ตรวจรับสินค้าครบ ${Array.isArray(checked_items) ? checked_items.length : 0} รายการ + เซลฟี่ยืนยันแล้ว${overdueNote} • ส่งรหัสลับให้ลูกค้าแล้ว`,
         ]
       );
     }
@@ -586,8 +703,9 @@ router.post("/delivery/shipper/pickup-selfie", async (req, res) => {
     await client.query("COMMIT");
     res.json({
       success: true,
-      message: `รับสินค้าสำเร็จ! เริ่มจับเวลาจัดส่ง ${totalAllowedMin} นาที`,
+      message: `ตรวจรับสินค้าเรียบร้อย! ส่งรหัสลับรับสินค้าให้ลูกค้าแล้ว (เวลาจัดส่ง ${totalAllowedMin} นาที)`,
       job: upd.rows[0],
+      dropoff_verify_code: secretDeliveryCode,
       total_allowed_minutes: totalAllowedMin,
     });
   } catch (err) {
