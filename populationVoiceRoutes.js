@@ -33,15 +33,18 @@ function httpsJsonRequest(method, path, bodyObj = null, timeoutMs = 45000) {
       },
     };
 
-    const req = https.request(options, (res) => {
-      let raw = "";
-      res.on("data", (chunk) => { raw += chunk; });
+        const req = https.request(options, (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => { chunks.push(chunk); });
       res.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8");
         let parsed = {};
         try { parsed = raw ? JSON.parse(raw) : {}; } catch { parsed = { raw }; }
         resolve({ status: res.statusCode || 0, data: parsed });
       });
     });
+
+
 
     req.setTimeout(timeoutMs, () => {
       req.destroy(new Error("Gemini API timeout"));
