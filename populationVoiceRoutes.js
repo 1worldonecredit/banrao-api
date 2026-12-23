@@ -1,8 +1,11 @@
 const express = require("express");
 
+const GEMINI_HOST = "generativelanguage.googleapis.com";
 const MODEL_CANDIDATES = [
   process.env.GEMINI_MODEL || "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
   "gemini-2.0-flash",
+  "gemini-flash-latest",
 ];
 
 const THAI_MONTHS = [
@@ -70,10 +73,12 @@ function extractJsonObject(rawText) {
 }
 
 async function callGeminiStructured({ apiKey, systemInstruction, userPrompt }) {
+  const cleanKey = String(apiKey || "").trim();
   let lastError = null;
+
   for (const model of MODEL_CANDIDATES) {
     try {
-      const url = `[https://generativelanguage.googleapis.com/v1beta/models/$](https://generativelanguage.googleapis.com/v1beta/models/$){model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const url = `${"https"}://${GEMINI_HOST}/v1beta/models/${model}:generateContent?key=${encodeURIComponent(cleanKey)}`;
       const res = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -87,9 +92,11 @@ async function callGeminiStructured({ apiKey, systemInstruction, userPrompt }) {
         }),
       });
 
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        lastError = new Error(data?.error?.message || `Gemini HTTP ${res.status}`);
+        const msg = data?.error?.message || `Gemini HTTP ${res.status}`;
+        console.error(`[Gemini:${model}] failed (${res.status}):`, msg);
+        lastError = new Error(`[${res.status}] ${msg}`);
         continue;
       }
 
@@ -100,9 +107,11 @@ async function callGeminiStructured({ apiKey, systemInstruction, userPrompt }) {
       }
       return extractJsonObject(text);
     } catch (err) {
+      console.error(`[Gemini:${model}] exception:`, err.message);
       lastError = err;
     }
   }
+
   throw lastError || new Error("ไม่สามารถเชื่อมต่อ Gemini API ได้");
 }
 
@@ -111,7 +120,7 @@ module.exports = function createPopulationVoiceRoutes(pgPool) {
 
   // API สนทนาด้วยเสียงสำหรับหน้าจัดการประชากร
   router.post("/ai/population-assistant", async (req, res) => {
-    const apiKey = process.env.GEMINI_API_KEY;
+    const apiKey = String(process.env.GEMINI_API_KEY || "").trim();
     if (!apiKey) {
       return res.status(500).json({
         success: false,
@@ -190,7 +199,9 @@ module.exports = function createPopulationVoiceRoutes(pgPool) {
 
 กติกาการเก็บข้อมูลสมาชิก (สำคัญมาก):
 - หากผู้ใช้บอกว่า "เพิ่มบ้านเลขที่ 25/3 มีผู้อยู่อาศัย 3 คน":
-  ให้เก็บ house_no = "25/3" และ expected_member_count = 3 ไว้ใน updated_draft_state แล้วถามชื่อ "เจ้าบ้าน" (สมาชิกคนที่ 1) ต่อทันที เพื่อให้คุยลื่นไหลไม่ต้องหยุดยืนยันหลายรอบ
+  ให้เก็บ house_no = "25/3" และ expected_member_count = 3 ไว้ใน updated_draft_state แล้วถามชื่อ "เจ้าบ้าน" (สมาชิกคนที่ 1) ต่อทันที
+- หากผู้ใช้บอกว่า "เพิ่มประชากรบ้านเลขที่ 3" หรือ "เพิ่มผู้อยู่อาศัยบ้านเลขที่ 3" (บ้านที่มีอยู่ในรายการบ้านแล้ว):
+  ให้ตั้ง active_household_id และ active_house_no เป็นบ้านเลขที่ 3 ใน updated_draft_state แล้วถามชื่อ-นามสกุลของสมาชิกคนถัดไปที่จะเพิ่มทันที
 - ข้อมูลที่ต้องเก็บให้ครบก่อนขอคำยืนยันบันทึกสมาชิก 1 คน:
   1. ชื่อจริง (first_name) และ นามสกุล (last_name)
      * ตัดคำนำหน้าออกจาก first_name เสมอ! เช่น "นายคม มามี" -> first_name="คม", last_name="มามี", gender="MALE"
@@ -200,13 +211,12 @@ module.exports = function createPopulationVoiceRoutes(pgPool) {
   2. เลขบัตรประชาชน 13 หลัก (citizen_id ตัวเลขล้วนไม่มีขีด) หรือถ้าเป็นชาวต่างชาติ (is_foreigner=true) ให้ถามเลขพาสปอร์ต (passport_no) และสัญชาติ (nationality)
   3. วันเดือนปีเกิด (date_of_birth แปลงเป็น ค.ศ. รูปแบบ YYYY-MM-DD เช่น 12 มกราคม 2515 -> "1972-01-12" โดยนำ พ.ศ. ลบ 543)
   4. สถานะในบ้าน (relationship): คนแรกของบ้านใหม่มักเป็น "เจ้าบ้าน" คนถัดไปเป็น "ผู้อาศัย" (หรือถ้าไม่ได้มีชื่อในทะเบียนบ้าน ให้ resident_type="NON_REGISTERED" เช่น "เช่ารายเดือน", "ญาติ", "คนงาน")
-- ถามทีละ 1-2 คำถามสั้นๆ แบบธรรมชาติ (เช่น "เจ้าบ้านคือใครครับ?", "เลขบัตรประชาชนคุณคม มามี คือเลขอะไรครับ?", "วันเดือนปีเกิดคุณคม มามี คือวันที่เท่าไหร่ครับ?")
+- ถามทีละ 1-2 คำถามสั้นๆ แบบธรรมชาติ (เช่น "ผู้อาศัยที่จะเพิ่มในบ้านเลขที่ 3 ชื่อ-นามสกุลอะไรครับ?", "เลขบัตรประชาชนคุณคม มามี คือเลขอะไรครับ?", "วันเดือนปีเกิดคุณคม มามี คือวันที่เท่าไหร่ครับ?")
 - หากผู้ใช้พูดหลายอย่างพร้อมกันในประโยคเดียว ให้ดึงทุกอย่างมาเก็บไว้ใน updated_draft_state แล้วถามเฉพาะส่วนที่ยังขาด
 
 กฎเหล็กก่อนบันทึกฐานข้อมูล (ห้ามละเมิด):
 - ห้ามสั่ง action_to_execute เป็นคำสั่งบันทึกเด็ดขาดจนกว่าคุณจะได้สรุปทวนข้อมูลให้ผู้ใช้ฟัง และผู้ใช้ตอบยืนยันแล้ว (เช่น "ใช่", "ถูกต้อง", "บันทึกเลย", "ตกลง", "ได้เลย", "โอเค")
-- ตอนสรุปทวนข้อมูล: ให้ตั้ง action_to_execute = "NONE", needs_confirmation = true และสร้าง confirmation_card ให้ครบชัดเจน พร้อมทวนใน reply_speech เช่น:
-  "คุณต้องการเพิ่มข้อมูลผู้อาศัยในบ้านเลขที่ 25/3 คนที่ 1 คือ คุณคม มามี เลขบัตรประชาชน 3670101158578 เกิดวันที่ 12 มกราคม 2515 สถานะเจ้าบ้าน ใช่หรือไม่ครับ?"
+- ตอนสรุปทวนข้อมูล: ให้ตั้ง action_to_execute = "NONE", needs_confirmation = true และสร้าง confirmation_card ให้ครบชัดเจน พร้อมทวนใน reply_speech
 - หากผู้ใช้ตอบแก้ไขจุดใด ให้แก้ไขใน updated_draft_state แล้วทวนใหม่อีกครั้ง
 - เมื่อผู้ใช้ตอบยืนยันแล้ว ให้ส่ง action_to_execute ดังนี้:
   * "CREATE_HOUSE_AND_MEMBER": เมื่อบ้านเลขที่นี้ยังไม่มีในรายการบ้าน และพร้อมบันทึกสมาชิกคนแรกเข้าบ้านนั้นเลย
@@ -292,7 +302,7 @@ ${recentHistory || "(เริ่มบทสนทนาใหม่)"}
       let dataChanged = false;
       let focusHouseholdId = nextDraftState.active_household_id || activeHouse?.household_id || null;
 
-      // ตรวจสอบเลขบัตรประชาชนตอนกำลังจะขอคำยืนยัน (กันเลขไม่ครบ 13 หลัก + เตือนสูตร Mod 11)
+      // ตรวจสอบเลขบัตรประชาชนตอนกำลังจะขอคำยืนยัน
       if (needsConfirmation && !payload.is_foreigner && payload.citizen_id) {
         const chk = validateThaiCitizenId(payload.citizen_id);
         if (!chk.is13Digits) {
@@ -356,7 +366,6 @@ ${recentHistory || "(เริ่มบทสนทนาใหม่)"}
           Number(payload.expected_member_count || nextDraftState.expected_member_count || activeHouse?.expected_member_count || 1)
         );
 
-        // หากยังไม่มีบ้านในระบบ ให้สร้างบ้านให้ก่อนอัตโนมัติ
         if (!targetHouseholdId && targetHouseNo) {
           const existHouse = households.find((h) => String(h.house_no).trim() === targetHouseNo);
           if (existHouse) {
@@ -400,7 +409,6 @@ ${recentHistory || "(เริ่มบทสนทนาใหม่)"}
         } else if (isForeigner && !cleanPassport) {
           replySpeech = "ยังไม่มีเลขพาสปอร์ตครับ รบกวนบอกเลขพาสปอร์ตอีกครั้งนะครับ";
         } else {
-          // ตรวจสอบความซ้ำซ้อนตามกฎเดียวกับ API เดิม 100%
           const idToCheck = isForeigner ? cleanPassport : cleanCitizenId;
           const idColumn = isForeigner ? "passport_no" : "citizen_id";
           const existingRecords = await pgPool.query(
@@ -463,7 +471,6 @@ ${recentHistory || "(เริ่มบทสนทนาใหม่)"}
             needsConfirmation = false;
             confirmationCard = null;
 
-            // นับจำนวนสมาชิกปัจจุบันเพื่อถามคนถัดไปต่ออัตโนมัติ
             const cntRes = await pgPool.query(
               `SELECT COUNT(*)::int AS cnt FROM household_members WHERE household_id = $1`,
               [targetHouseholdId]
@@ -488,7 +495,7 @@ ${recentHistory || "(เริ่มบทสนทนาใหม่)"}
                 pending_action_type: null,
                 pending_member: {},
               };
-              replySpeech = `ระบบบันทึกข้อมูล คุณ${firstName} ${lastName} สำเร็จแล้วครับ ตอนนี้บ้านเลขที่ ${targetHouseNo} บันทึกสมาชิกครบทั้ง ${targetExpected} คนเรียบร้อยแล้วครับ วันนี้ต้องการเพิ่มบ้านหลังอื่น หรือแก้ไขข้อมูลตรงไหนต่อดีครับ?`;
+              replySpeech = `ระบบบันทึกข้อมูล คุณ${firstName} ${lastName} สำเร็จแล้วครับ ตอนนี้บ้านเลขที่ ${targetHouseNo} บันทึกสมาชิกครบทั้ง ${targetExpected} คนเรียบร้อยแล้วครับ วันนี้มีลูกบ้านหรือข้อมูลที่ต้องการเพิ่มอื่นๆ หรือไม่ครับ?`;
             }
           }
         }
@@ -570,7 +577,6 @@ ${recentHistory || "(เริ่มบทสนทนาใหม่)"}
         }
       }
 
-      // หา household_id ถ้า AI ระบุ select_house_no มาให้หน้าจอเลือกบ้านตาม
       if (!focusHouseholdId && ai.select_house_no) {
         const matched = households.find(
           (h) => String(h.house_no).trim() === String(ai.select_house_no).trim()
@@ -595,10 +601,24 @@ ${recentHistory || "(เริ่มบทสนทนาใหม่)"}
       });
     } catch (err) {
       console.error("[population-assistant] error:", err);
+      const rawErr = String(err?.message || "Unknown error");
+
+      let friendlySpeech = "ขออภัยครับ ระบบเชื่อมต่อผู้ช่วย AI ขัดข้องชั่วคราว ลองพูดใหม่อีกครั้งนะครับ";
+      if (/API key|API_KEY_INVALID|leaked|revoked|403|401/i.test(rawErr)) {
+        friendlySpeech =
+          "รหัส GEMINI_API_KEY ใน Railway ไม่ถูกต้องหรือถูกระงับครับ กรุณากดสร้างคีย์ใหม่ใน Google AI Studio แล้วนำไปเปลี่ยนใน Railway นะครับ";
+      } else if (/429|quota|RESOURCE_EXHAUSTED/i.test(rawErr)) {
+        friendlySpeech =
+          "โควต้าการใช้งาน Gemini API เต็มชั่วคราวครับ กรุณารอสัก 1 นาทีแล้วลองพูดใหม่อีกครั้งนะครับ";
+      } else if (/404|not found/i.test(rawErr)) {
+        friendlySpeech =
+          "ไม่พบชื่อโมเดล Gemini ที่เรียกใช้งานครับ กรุณาตรวจสอบ Deploy Logs ใน Railway นะครับ";
+      }
+
       res.status(500).json({
         success: false,
-        reply_speech: "ขออภัยครับ ระบบเชื่อมต่อผู้ช่วย AI ขัดข้องชั่วคราว ลองพูดใหม่อีกครั้งนะครับ",
-        message: err.message,
+        reply_speech: friendlySpeech,
+        message: rawErr,
       });
     }
   });
