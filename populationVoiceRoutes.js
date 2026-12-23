@@ -3,10 +3,10 @@ const https = require("https");
 
 const GEMINI_HOST = "generativelanguage.googleapis.com";
 const PREFERRED_MODELS = [
-  process.env.GEMINI_MODEL || "gemini-2.5-flash",
-  "gemini-2.5-flash-lite",
-  "gemini-2.0-flash",
+  process.env.GEMINI_MODEL || "gemini-3.8-flash",
+  "gemini-3.5-flash-lite",
   "gemini-flash-latest",
+  "gemini-flash-lite-latest",
 ];
 
 const THAI_MONTHS = [
@@ -14,7 +14,11 @@ const THAI_MONTHS = [
   "กรกฎาคม", "สิงหาคม", "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม",
 ];
 
-// ฟังก์ชันยิง HTTPS มาตรฐานของ Node.js (ทำงานได้ทุกเวอร์ชัน ไม่มีปัญหาเรื่อง fetch)
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// ฟังก์ชันยิง HTTPS มาตรฐานของ Node.js
 function httpsJsonRequest(method, path, bodyObj = null, timeoutMs = 45000) {
   return new Promise((resolve, reject) => {
     const payload = bodyObj ? JSON.stringify(bodyObj) : null;
@@ -48,7 +52,7 @@ function httpsJsonRequest(method, path, bodyObj = null, timeoutMs = 45000) {
   });
 }
 
-// ค้นหาชื่อโมเดลที่ใช้งานได้จริงจากบัญชีผู้ใช้อัตโนมัติ (กันพลาดกรณีชื่อโมเดลเปลี่ยน)
+// ค้นหาเฉพาะโมเดล Flash สำหรับคุยข้อความและอ่านภาพ (กรองโมเดล TTS / Image / Audio ทิ้ง)
 async function discoverFlashModels(cleanKey) {
   try {
     const res = await httpsJsonRequest(
@@ -59,14 +63,25 @@ async function discoverFlashModels(cleanKey) {
     );
     if (res.status !== 200 || !Array.isArray(res.data?.models)) return [];
     return res.data.models
-      .filter(
-        (m) =>
-          Array.isArray(m.supportedGenerationMethods) &&
-          m.supportedGenerationMethods.includes("generateContent") &&
-          /flash/i.test(m.name || "")
-      )
+      .filter((m) => {
+        const name = String(m.name || "");
+        const methods = Array.isArray(m.supportedGenerationMethods)
+          ? m.supportedGenerationMethods
+          : [];
+        return (
+          methods.includes("generateContent") &&
+          /flash/i.test(name) &&
+          !/(tts|image|audio|embedding|live|robotics|computer-use)/i.test(name)
+        );
+      })
       .map((m) => String(m.name).replace(/^models\//, ""))
-      .slice(0, 4);
+      .sort((a, b) => {
+        // ให้สิทธิ์รุ่นใหม่ (gemini-3) ขึ้นก่อนเสมอ
+        const aNew = /gemini-3/i.test(a) ? 0 : 1;
+        const bNew = /gemini-3/i.test(b) ? 0 : 1;
+        return aNew - bNew;
+      })
+      .slice(0, 6);
   } catch {
     return [];
   }
@@ -96,7 +111,7 @@ function formatCitizenIdDisplay(raw) {
   return `${v.slice(0, 1)}-${v.slice(1, 5)}-${v.slice(5, 10)}-${v.slice(10, 12)}-${v.slice(12, 13)}`;
 }
 
-// แปลงวันเกิดให้เป็น ค.ศ. YYYY-MM-DD เสมอ (กันกรณี AI ส่งปี พ.ศ. มา)
+// แปลงวันเกิดให้เป็น ค.ศ. YYYY-MM-DD เสมอ
 function normalizeDobToCE(dobStr) {
   if (!dobStr) return null;
   const s = String(dobStr).trim().slice(0, 10);
@@ -131,7 +146,7 @@ function extractJsonObject(rawText) {
   return JSON.parse(cleaned);
 }
 
-// เรียก Gemini API รองรับทั้งข้อความ (Voice AI) และรูปภาพ (สแกนบัตรประชาชน)
+// เรียก Gemini API พร้อมสลับรุ่นใหม่ + ลองใหม่อัตโนมัติเมื่อเจอ 503 (คิวแน่นชั่วคราว)
 async function callGeminiJSON({ apiKey, systemInstruction, parts }) {
   const cleanKey = String(apiKey || "").trim();
   let modelsToTry = [...new Set(PREFERRED_MODELS.filter(Boolean))];
@@ -140,54 +155,63 @@ async function callGeminiJSON({ apiKey, systemInstruction, parts }) {
 
   for (let i = 0; i < modelsToTry.length; i++) {
     const model = modelsToTry[i];
-    try {
-      const requestBody = {
-        contents: [{ role: "user", parts }],
-        generationConfig: {
-          temperature: 0.15,
-          maxOutputTokens: 2048,
-          responseMimeType: "application/json",
-        },
-      };
-      if (systemInstruction) {
-        requestBody.systemInstruction = { parts: [{ text: systemInstruction }] };
-      }
 
-      const path = `/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cleanKey)}`;
-      const res = await httpsJsonRequest("POST", path, requestBody, 45000);
-
-      if (res.status !== 200) {
-        const msg = res.data?.error?.message || `Gemini HTTP ${res.status}`;
-        console.error(`[Gemini:${model}] HTTP ${res.status}:`, msg);
-        lastError = new Error(`[${res.status}] ${msg}`);
-
-        // ถ้าคีย์ผิดหรือถูกระงับ หยุดลองทันทีเพื่อให้แจ้งสาเหตุที่แท้จริง
-        if (res.status === 401 || res.status === 403 || /API key|API_KEY_INVALID|leaked|revoked/i.test(msg)) {
-          throw lastError;
+    // ลองซ้ำได้สูงสุด 2 รอบต่อโมเดลเฉพาะกรณีเจอ 503 (High Demand ชั่วคราว)
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const requestBody = {
+          contents: [{ role: "user", parts }],
+          generationConfig: {
+            temperature: 0.15,
+            maxOutputTokens: 2048,
+            responseMimeType: "application/json",
+          },
+        };
+        if (systemInstruction) {
+          requestBody.systemInstruction = { parts: [{ text: systemInstruction }] };
         }
 
-        // ถ้าโมเดลไม่พบ ให้ดึงรายชื่อโมเดลจริงจากบัญชีมาลองต่ออัตโนมัติ
-        if (res.status === 404 && !triedDiscovery) {
-          triedDiscovery = true;
-          const discovered = await discoverFlashModels(cleanKey);
-          for (const dm of discovered) {
-            if (!modelsToTry.includes(dm)) modelsToTry.push(dm);
+        const path = `/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cleanKey)}`;
+        const res = await httpsJsonRequest("POST", path, requestBody, 45000);
+
+        if (res.status !== 200) {
+          const msg = res.data?.error?.message || `Gemini HTTP ${res.status}`;
+          console.error(`[Gemini:${model}] (รอบ ${attempt}) HTTP ${res.status}:`, msg);
+          lastError = new Error(`[${res.status}] ${msg}`);
+
+          if (res.status === 401 || res.status === 403 || /API key|API_KEY_INVALID|leaked|revoked/i.test(msg)) {
+            throw lastError;
           }
-        }
-        continue;
-      }
 
-      const text = res.data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-      if (!text) {
-        lastError = new Error("คำตอบจาก Gemini ว่างเปล่า");
-        continue;
-      }
-      return extractJsonObject(text);
-    } catch (err) {
-      console.error(`[Gemini:${model}] error:`, err.message);
-      lastError = err;
-      if (/\[401\]|\[403\]|API key|API_KEY_INVALID|leaked|revoked/i.test(err.message)) {
-        throw err;
+          // ถ้าคิวแน่นชั่วคราว (503) ให้รอ 1.5 วินาทีแล้วลองอีกรอบ ก่อนสลับไปโมเดลถัดไป
+          if (res.status === 503 && attempt === 1) {
+            await sleep(1500);
+            continue;
+          }
+
+          if (res.status === 404 && !triedDiscovery) {
+            triedDiscovery = true;
+            const discovered = await discoverFlashModels(cleanKey);
+            for (const dm of discovered) {
+              if (!modelsToTry.includes(dm)) modelsToTry.push(dm);
+            }
+          }
+          break;
+        }
+
+        const text = res.data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+        if (!text) {
+          lastError = new Error("คำตอบจาก Gemini ว่างเปล่า");
+          break;
+        }
+        return extractJsonObject(text);
+      } catch (err) {
+        console.error(`[Gemini:${model}] error:`, err.message);
+        lastError = err;
+        if (/\[401\]|\[403\]|API key|API_KEY_INVALID|leaked|revoked/i.test(err.message)) {
+          throw err;
+        }
+        break;
       }
     }
   }
@@ -197,7 +221,10 @@ async function callGeminiJSON({ apiKey, systemInstruction, parts }) {
 
 function buildFriendlyError(rawErr) {
   if (/API key|API_KEY_INVALID|leaked|revoked|\[403\]|\[401\]/i.test(rawErr)) {
-    return "รหัส GEMINI_API_KEY ใน Railway ไม่ถูกต้องหรือถูก Google ล็อกอัตโนมัติครับ กรุณากด Create API key ใหม่ใน Google AI Studio แล้วนำไปเปลี่ยนใน Railway (banrao-api) นะครับ";
+    return "รหัส GEMINI_API_KEY ใน Railway ไม่ถูกต้องหรือถูกระงับครับ กรุณากด Create API key ใหม่ใน Google AI Studio แล้วนำไปเปลี่ยนใน Railway ครับ";
+  }
+  if (/\[503\]|high demand|overloaded|UNAVAILABLE/i.test(rawErr)) {
+    return "ตอนนี้เซิร์ฟเวอร์ AI มีผู้ใช้งานพร้อมกันเยอะชั่วคราวครับ รบกวนพูดตอบประโยคเมื่อสักครู่อีกครั้งนะครับ";
   }
   if (/\[429\]|quota|RESOURCE_EXHAUSTED/i.test(rawErr)) {
     return "โควต้าการใช้งาน Gemini API เต็มชั่วคราวครับ กรุณารอสัก 1 นาทีแล้วลองใหม่อีกครั้งนะครับ";
@@ -205,8 +232,9 @@ function buildFriendlyError(rawErr) {
   if (/\[404\]|not found/i.test(rawErr)) {
     return "ไม่พบชื่อโมเดล Gemini ที่เรียกใช้งานครับ";
   }
-  return "ขออภัยครับ ระบบเชื่อมต่อผู้ช่วย AI ขัดข้องชั่วคราว กรุณาตรวจสอบข้อความแจ้งเตือนด้านล่างนะครับ";
+  return "ขออภัยครับ ระบบเชื่อมต่อผู้ช่วย AI ขัดข้องชั่วคราว ลองพูดใหม่อีกครั้งนะครับ";
 }
+
 
 module.exports = function createPopulationVoiceRoutes(pgPool) {
   const router = express.Router();
