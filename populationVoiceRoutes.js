@@ -1,7 +1,8 @@
 const express = require("express");
+const https = require("https");
 
 const GEMINI_HOST = "generativelanguage.googleapis.com";
-const MODEL_CANDIDATES = [
+const PREFERRED_MODELS = [
   process.env.GEMINI_MODEL || "gemini-2.5-flash",
   "gemini-2.5-flash-lite",
   "gemini-2.0-flash",
@@ -12,6 +13,64 @@ const THAI_MONTHS = [
   "มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน",
   "กรกฎาคม", "สิงหาคม", "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม",
 ];
+
+// ฟังก์ชันยิง HTTPS มาตรฐานของ Node.js (ทำงานได้ทุกเวอร์ชัน ไม่มีปัญหาเรื่อง fetch)
+function httpsJsonRequest(method, path, bodyObj = null, timeoutMs = 45000) {
+  return new Promise((resolve, reject) => {
+    const payload = bodyObj ? JSON.stringify(bodyObj) : null;
+    const options = {
+      hostname: GEMINI_HOST,
+      port: 443,
+      path,
+      method,
+      headers: {
+        "Content-Type": "application/json",
+        ...(payload ? { "Content-Length": Buffer.byteLength(payload) } : {}),
+      },
+    };
+
+    const req = https.request(options, (res) => {
+      let raw = "";
+      res.on("data", (chunk) => { raw += chunk; });
+      res.on("end", () => {
+        let parsed = {};
+        try { parsed = raw ? JSON.parse(raw) : {}; } catch { parsed = { raw }; }
+        resolve({ status: res.statusCode || 0, data: parsed });
+      });
+    });
+
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error("Gemini API timeout"));
+    });
+    req.on("error", (err) => reject(err));
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+// ค้นหาชื่อโมเดลที่ใช้งานได้จริงจากบัญชีผู้ใช้อัตโนมัติ (กันพลาดกรณีชื่อโมเดลเปลี่ยน)
+async function discoverFlashModels(cleanKey) {
+  try {
+    const res = await httpsJsonRequest(
+      "GET",
+      `/v1beta/models?key=${encodeURIComponent(cleanKey)}`,
+      null,
+      15000
+    );
+    if (res.status !== 200 || !Array.isArray(res.data?.models)) return [];
+    return res.data.models
+      .filter(
+        (m) =>
+          Array.isArray(m.supportedGenerationMethods) &&
+          m.supportedGenerationMethods.includes("generateContent") &&
+          /flash/i.test(m.name || "")
+      )
+      .map((m) => String(m.name).replace(/^models\//, ""))
+      .slice(0, 4);
+  } catch {
+    return [];
+  }
+}
 
 // ตรวจสอบเลขบัตรประชาชนไทย 13 หลัก (เช็กความยาว + สูตร Mod 11)
 function validateThaiCitizenId(raw) {
@@ -72,59 +131,331 @@ function extractJsonObject(rawText) {
   return JSON.parse(cleaned);
 }
 
-async function callGeminiStructured({ apiKey, systemInstruction, userPrompt }) {
+// เรียก Gemini API รองรับทั้งข้อความ (Voice AI) และรูปภาพ (สแกนบัตรประชาชน)
+async function callGeminiJSON({ apiKey, systemInstruction, parts }) {
   const cleanKey = String(apiKey || "").trim();
+  let modelsToTry = [...new Set(PREFERRED_MODELS.filter(Boolean))];
   let lastError = null;
+  let triedDiscovery = false;
 
-  for (const model of MODEL_CANDIDATES) {
+  for (let i = 0; i < modelsToTry.length; i++) {
+    const model = modelsToTry[i];
     try {
-      const url = `${"https"}://${GEMINI_HOST}/v1beta/models/${model}:generateContent?key=${encodeURIComponent(cleanKey)}`;
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          system_instruction: { parts: [{ text: systemInstruction }] },
-          contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-          generationConfig: {
-            temperature: 0.2,
-            responseMimeType: "application/json",
-          },
-        }),
-      });
+      const requestBody = {
+        contents: [{ role: "user", parts }],
+        generationConfig: {
+          temperature: 0.15,
+          maxOutputTokens: 2048,
+          responseMimeType: "application/json",
+        },
+      };
+      if (systemInstruction) {
+        requestBody.systemInstruction = { parts: [{ text: systemInstruction }] };
+      }
 
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const msg = data?.error?.message || `Gemini HTTP ${res.status}`;
-        console.error(`[Gemini:${model}] failed (${res.status}):`, msg);
+      const path = `/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cleanKey)}`;
+      const res = await httpsJsonRequest("POST", path, requestBody, 45000);
+
+      if (res.status !== 200) {
+        const msg = res.data?.error?.message || `Gemini HTTP ${res.status}`;
+        console.error(`[Gemini:${model}] HTTP ${res.status}:`, msg);
         lastError = new Error(`[${res.status}] ${msg}`);
+
+        // ถ้าคีย์ผิดหรือถูกระงับ หยุดลองทันทีเพื่อให้แจ้งสาเหตุที่แท้จริง
+        if (res.status === 401 || res.status === 403 || /API key|API_KEY_INVALID|leaked|revoked/i.test(msg)) {
+          throw lastError;
+        }
+
+        // ถ้าโมเดลไม่พบ ให้ดึงรายชื่อโมเดลจริงจากบัญชีมาลองต่ออัตโนมัติ
+        if (res.status === 404 && !triedDiscovery) {
+          triedDiscovery = true;
+          const discovered = await discoverFlashModels(cleanKey);
+          for (const dm of discovered) {
+            if (!modelsToTry.includes(dm)) modelsToTry.push(dm);
+          }
+        }
         continue;
       }
 
-      const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+      const text = res.data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
       if (!text) {
         lastError = new Error("คำตอบจาก Gemini ว่างเปล่า");
         continue;
       }
       return extractJsonObject(text);
     } catch (err) {
-      console.error(`[Gemini:${model}] exception:`, err.message);
+      console.error(`[Gemini:${model}] error:`, err.message);
       lastError = err;
+      if (/\[401\]|\[403\]|API key|API_KEY_INVALID|leaked|revoked/i.test(err.message)) {
+        throw err;
+      }
     }
   }
 
   throw lastError || new Error("ไม่สามารถเชื่อมต่อ Gemini API ได้");
 }
 
+function buildFriendlyError(rawErr) {
+  if (/API key|API_KEY_INVALID|leaked|revoked|\[403\]|\[401\]/i.test(rawErr)) {
+    return "รหัส GEMINI_API_KEY ใน Railway ไม่ถูกต้องหรือถูก Google ล็อกอัตโนมัติครับ กรุณากด Create API key ใหม่ใน Google AI Studio แล้วนำไปเปลี่ยนใน Railway (banrao-api) นะครับ";
+  }
+  if (/\[429\]|quota|RESOURCE_EXHAUSTED/i.test(rawErr)) {
+    return "โควต้าการใช้งาน Gemini API เต็มชั่วคราวครับ กรุณารอสัก 1 นาทีแล้วลองใหม่อีกครั้งนะครับ";
+  }
+  if (/\[404\]|not found/i.test(rawErr)) {
+    return "ไม่พบชื่อโมเดล Gemini ที่เรียกใช้งานครับ";
+  }
+  return "ขออภัยครับ ระบบเชื่อมต่อผู้ช่วย AI ขัดข้องชั่วคราว กรุณาตรวจสอบข้อความแจ้งเตือนด้านล่างนะครับ";
+}
+
 module.exports = function createPopulationVoiceRoutes(pgPool) {
   const router = express.Router();
 
-  // API สนทนาด้วยเสียงสำหรับหน้าจัดการประชากร
+  // รองรับรูปภาพสแกนบัตรประชาชนขนาดใหญ่
+  router.use(express.json({ limit: "15mb" }));
+
+  // ==========================================
+  // 0. ลิงก์ทดสอบสถานะ GEMINI_API_KEY (เปิดในเบราว์เซอร์เช็กได้ทันที: /api/ai/health)
+  // ==========================================
+  router.get("/ai/health", async (req, res) => {
+    const apiKey = String(process.env.GEMINI_API_KEY || "").trim();
+    if (!apiKey) {
+      return res.status(500).json({
+        success: false,
+        has_key: false,
+        message: "ยังไม่ได้ตั้งค่า GEMINI_API_KEY ใน Railway (banrao-api)",
+      });
+    }
+    try {
+      const check = await httpsJsonRequest(
+        "GET",
+        `/v1beta/models?key=${encodeURIComponent(apiKey)}`,
+        null,
+        15000
+      );
+      if (check.status !== 200) {
+        return res.status(check.status || 500).json({
+          success: false,
+          has_key: true,
+          key_tail: apiKey.slice(-4),
+          gemini_status: check.status,
+          error: check.data?.error?.message || "Gemini key rejected",
+        });
+      }
+      const flashModels = (check.data?.models || [])
+        .map((m) => String(m.name || "").replace(/^models\//, ""))
+        .filter((n) => /flash/i.test(n))
+        .slice(0, 6);
+
+      res.json({
+        success: true,
+        has_key: true,
+        key_tail: apiKey.slice(-4),
+        available_flash_models: flashModels,
+        message: "เชื่อมต่อ Gemini API สำเร็จพร้อมใช้งานทั้งโหมดเสียงและโหมดสแกนบัตร!",
+      });
+    } catch (err) {
+      res.status(500).json({
+        success: false,
+        has_key: true,
+        error: err.message,
+      });
+    }
+  });
+
+  // ==========================================
+  // 1. โหมดสแกนบัตรประชาชน / พาสปอร์ต ด้วย AI Vision
+  // ==========================================
+  router.post("/ai/scan-id-card", async (req, res) => {
+    const apiKey = String(process.env.GEMINI_API_KEY || "").trim();
+    if (!apiKey) {
+      return res.status(500).json({
+        success: false,
+        message: "ระบบยังไม่ได้ตั้งค่า GEMINI_API_KEY ใน Railway (banrao-api)",
+      });
+    }
+
+    const { image_base64, mime_type = "image/jpeg", village_id = null } = req.body || {};
+    if (!image_base64) {
+      return res.status(400).json({
+        success: false,
+        message: "กรุณาถ่ายรูปหรือเลือกรูปภาพบัตรประชาชนก่อนกดสแกน",
+      });
+    }
+
+    try {
+      let cleanBase64 = String(image_base64).trim();
+      let detectedMime = mime_type || "image/jpeg";
+      const dataUrlMatch = cleanBase64.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+      if (dataUrlMatch) {
+        detectedMime = dataUrlMatch[1];
+        cleanBase64 = dataUrlMatch[2];
+      }
+
+      const systemInstruction = `
+คุณคือระบบอ่านข้อมูลจากภาพบัตรประจำตัวประชาชนไทย และหนังสือเดินทาง (Passport) เพื่อกรอกเข้าทะเบียนประชากรหมู่บ้านอย่างแม่นยำ 100%
+
+กติกาการแกะข้อมูล:
+1. ตรวจสอบว่าเป็น "บัตรประชาชนไทย" (is_foreigner = false) หรือ "พาสปอร์ต/บัตรต่างชาติ" (is_foreigner = true)
+2. กรณีบัตรประชาชนไทย:
+   - citizen_id: ดึงตัวเลข 13 หลักล้วนๆ ไม่มีขีด ไม่มีช่องว่าง
+   - แยกคำนำหน้าชื่อ (นาย / นาง / นางสาว / ด.ช. / ด.ญ. / เด็กชาย / เด็กหญิง) ออกจาก first_name เสมอ!
+     * "นาย" หรือ "เด็กชาย" หรือ "ด.ช." -> gender = "MALE"
+     * "นาง" หรือ "นางสาว" หรือ "เด็กหญิง" หรือ "ด.ญ." -> gender = "FEMALE"
+   - first_name: ชื่อจริงภาษาไทย (ไม่มีคำนำหน้า)
+   - last_name: นามสกุลภาษาไทย
+   - date_of_birth: แปลงวันเกิดเป็น ค.ศ. รูปแบบ "YYYY-MM-DD" เสมอ (หากบนบัตรเป็น พ.ศ. เช่น 12 ม.ค. 2515 ให้ลบ 543 -> "1972-01-12")
+   - house_no: ดึงเฉพาะ "บ้านเลขที่" จากบรรทัดที่อยู่บนบัตร (เช่น "25/3 หมู่ที่ 17 ต.นายม..." -> house_no = "25/3") หากอ่านไม่ชัดให้เป็น ""
+   - address_full: ข้อความที่อยู่ทั้งหมดที่อ่านได้บนบัตร
+   - nationality: "ไทย"
+3. กรณีพาสปอร์ต / ชาวต่างชาติ:
+   - is_foreigner = true
+   - passport_no: เลขพาสปอร์ตตัวพิมพ์ใหญ่ทั้งหมด
+   - nationality: ชื่อสัญชาติภาษาไทย (เช่น "เมียนมา", "ลาว", "กัมพูชา", "จีน")
+   - first_name, last_name, gender ("MALE" หรือ "FEMALE"), date_of_birth ("YYYY-MM-DD")
+4. หากภาพไม่ชัดหรือไม่ใช่บัตรประจำตัว ให้ตั้ง readable = false และอธิบายเหตุผลสั้นๆ ใน unreadable_reason
+
+ตอบกลับเป็น JSON เท่านั้นตามโครงสร้างนี้:
+{
+  "readable": true,
+  "unreadable_reason": "",
+  "is_foreigner": false,
+  "citizen_id": "",
+  "passport_no": "",
+  "nationality": "ไทย",
+  "title": "",
+  "first_name": "",
+  "last_name": "",
+  "gender": "MALE",
+  "date_of_birth": "",
+  "house_no": "",
+  "address_full": ""
+}
+`;
+
+      const ai = await callGeminiJSON({
+        apiKey,
+        systemInstruction,
+        parts: [
+          { text: "กรุณาอ่านข้อมูลจากภาพบัตรประจำตัวนี้ให้ครบถ้วนและแม่นยำตามรูปแบบ JSON ที่กำหนด" },
+          {
+            inlineData: {
+              mimeType: detectedMime,
+              data: cleanBase64,
+            },
+          },
+        ],
+      });
+
+      if (ai.readable === false) {
+        return res.status(400).json({
+          success: false,
+          message: ai.unreadable_reason || "ภาพไม่ชัดหรือไม่พบบัตรประชาชน กรุณาถ่ายใหม่อีกครั้งให้สว่างและเห็นตัวอักษรชัดเจนครับ",
+        });
+      }
+
+      const isForeigner = Boolean(ai.is_foreigner);
+      const idCheck = validateThaiCitizenId(ai.citizen_id);
+      const cleanCitizenId = isForeigner ? null : idCheck.cleaned || null;
+      const cleanPassport = isForeigner
+        ? String(ai.passport_no || "").trim().toUpperCase() || null
+        : null;
+      const dobCE = normalizeDobToCE(ai.date_of_birth);
+
+      let birthDay = "";
+      let birthMonth = "";
+      let birthYearBE = "";
+      if (dobCE) {
+        const [y, m, d] = dobCE.split("-").map(Number);
+        birthDay = String(d);
+        birthMonth = String(m);
+        birthYearBE = String(y + 543);
+      }
+
+      const extractedHouseNo = String(ai.house_no || "").trim();
+
+      // จับคู่บ้านเลขที่บนบัตรกับบ้านที่มีอยู่ในหมู่บ้านนี้โดยอัตโนมัติ
+      let matchedHousehold = null;
+      if (village_id && extractedHouseNo) {
+        const hRes = await pgPool.query(
+          `SELECT h.*,
+                  (SELECT COUNT(*)::int FROM household_members m WHERE m.household_id = h.household_id) AS current_count
+           FROM households h
+           WHERE h.village_id = $1 AND TRIM(h.house_no) = $2
+           LIMIT 1`,
+          [village_id, extractedHouseNo]
+        );
+        if (hRes.rowCount > 0) {
+          matchedHousehold = hRes.rows[0];
+        }
+      }
+
+      // เช็กล่วงหน้าว่าเลขบัตรนี้เคยมีในฐานข้อมูลแล้วหรือยัง
+      let duplicateMember = null;
+      const idToCheck = isForeigner ? cleanPassport : cleanCitizenId;
+      if (idToCheck) {
+        const idCol = isForeigner ? "passport_no" : "citizen_id";
+        const dupRes = await pgPool.query(
+          `SELECT m.member_id, m.household_id, m.first_name, m.last_name, m.resident_type, m.status,
+                  h.house_no
+           FROM household_members m
+           LEFT JOIN households h ON h.household_id = m.household_id
+           WHERE m.${idCol} = $1
+           LIMIT 1`,
+          [idToCheck]
+        );
+        if (dupRes.rowCount > 0) {
+          duplicateMember = dupRes.rows[0];
+        }
+      }
+
+      res.json({
+        success: true,
+        data: {
+          is_foreigner: isForeigner,
+          citizen_id: cleanCitizenId || "",
+          citizen_id_formatted: cleanCitizenId ? formatCitizenIdDisplay(cleanCitizenId) : "",
+          citizen_id_valid: isForeigner ? true : idCheck.is13Digits && idCheck.isMod11Valid,
+          passport_no: cleanPassport || "",
+          nationality: isForeigner ? String(ai.nationality || "").trim() : "ไทย",
+          title: String(ai.title || "").trim(),
+          first_name: String(ai.first_name || "").trim(),
+          last_name: String(ai.last_name || "").trim(),
+          gender: ["MALE", "FEMALE", "OTHER"].includes(String(ai.gender || "").toUpperCase())
+            ? String(ai.gender).toUpperCase()
+            : "",
+          date_of_birth: dobCE || "",
+          dob_thai_display: dobCE ? formatThaiDobSpeech(dobCE) : "",
+          birth_day: birthDay,
+          birth_month: birthMonth,
+          birth_year: birthYearBE,
+          house_no: extractedHouseNo,
+          address_full: String(ai.address_full || "").trim(),
+        },
+        matched_household: matchedHousehold,
+        duplicate_member: duplicateMember,
+      });
+    } catch (err) {
+      console.error("[scan-id-card] error:", err);
+      const rawErr = String(err?.message || "Unknown error");
+      res.status(500).json({
+        success: false,
+        message: buildFriendlyError(rawErr),
+        debug_error: rawErr,
+      });
+    }
+  });
+
+  // ==========================================
+  // 2. โหมดสนทนาด้วยเสียง (Voice AI) สำหรับหน้าจัดการประชากร
+  // ==========================================
   router.post("/ai/population-assistant", async (req, res) => {
     const apiKey = String(process.env.GEMINI_API_KEY || "").trim();
     if (!apiKey) {
       return res.status(500).json({
         success: false,
-        reply_speech: "ระบบยังไม่ได้ตั้งค่า GEMINI_API_KEY ใน Railway ครับ",
+        reply_speech: "ระบบยังไม่ได้ตั้งค่า GEMINI_API_KEY ใน Railway (banrao-api) ครับ",
+        debug_error: "Missing GEMINI_API_KEY",
       });
     }
 
@@ -145,7 +476,6 @@ module.exports = function createPopulationVoiceRoutes(pgPool) {
     }
 
     try {
-      // 1. ดึงข้อมูลบ้านปัจจุบันในหมู่บ้านจากฐานข้อมูลจริง
       const houseRes = await pgPool.query(
         `SELECT h.household_id, h.house_no, h.expected_member_count,
                 (SELECT COUNT(*)::int FROM household_members m WHERE m.household_id = h.household_id) AS current_count
@@ -156,7 +486,6 @@ module.exports = function createPopulationVoiceRoutes(pgPool) {
       );
       const households = houseRes.rows || [];
 
-      // 2. ถ้ากำลังโฟกัสบ้านหลังไหนอยู่ ให้ดึงรายชื่อสมาชิกปัจจุบันของบ้านนั้นไปด้วย
       let activeHouse = null;
       if (draft_state?.active_household_id) {
         activeHouse = households.find(
@@ -189,41 +518,31 @@ module.exports = function createPopulationVoiceRoutes(pgPool) {
 
       const systemInstruction = `
 คุณคือ "ผู้ช่วยบ้านเรา" ผู้ช่วยสนทนาด้วยเสียงภาษาไทยสำหรับหน้าจัดการข้อมูลทะเบียนประชากรของหมู่บ้าน
-บุคลิก: พูดคุยเป็นธรรมชาติ สุภาพ อบอุ่น เข้าใจง่ายเหมือนเลขาส่วนตัวหรือเพื่อนบ้านที่ช่วยจดข้อมูล ไม่ใช้ศัพท์เทคนิค ใช้คำลงท้าย "ครับ" สั้นกระชับเพื่อให้ฟังง่าย
+บุคลิก: พูดคุยเป็นธรรมชาติ สุภาพ อบอุ่น เข้าใจง่ายเหมือนเลขาส่วนตัว ใช้คำลงท้าย "ครับ" สั้นกระชับเพื่อให้ฟังง่าย
 
 หน้าที่ของคุณคือคุยโต้ตอบกับผู้ใช้เพื่อ:
 1) เพิ่มบ้านเลขที่ใหม่ และจำนวนคนตามทะเบียนบ้าน (หรือบ้าน "ไม่มีเลขที่ (ชื่อเจ้าของบ้าน)")
 2) เพิ่มสมาชิกเข้าบ้าน (ทั้งบ้านใหม่ที่กำลังสร้าง และบ้านที่มีอยู่แล้วในระบบ)
-3) แก้ไขข้อมูลสมาชิก หรือเปลี่ยนสถานะสมาชิก (เช่น ย้ายออกไปแล้ว / ไปอยู่ที่อื่น -> INACTIVE, กลับมาอยู่ -> ACTIVE)
+3) แก้ไขข้อมูลสมาชิก หรือเปลี่ยนสถานะสมาชิก (ACTIVE / INACTIVE)
 4) ตอบคำถามเกี่ยวกับข้อมูลบ้านและสมาชิกที่มีอยู่ในหมู่บ้าน
 
-กติกาการเก็บข้อมูลสมาชิก (สำคัญมาก):
-- หากผู้ใช้บอกว่า "เพิ่มบ้านเลขที่ 25/3 มีผู้อยู่อาศัย 3 คน":
-  ให้เก็บ house_no = "25/3" และ expected_member_count = 3 ไว้ใน updated_draft_state แล้วถามชื่อ "เจ้าบ้าน" (สมาชิกคนที่ 1) ต่อทันที
-- หากผู้ใช้บอกว่า "เพิ่มประชากรบ้านเลขที่ 3" หรือ "เพิ่มผู้อยู่อาศัยบ้านเลขที่ 3" (บ้านที่มีอยู่ในรายการบ้านแล้ว):
+กติกาการเก็บข้อมูลสมาชิก:
+- หากผู้ใช้บอกว่า "เพิ่มบ้านเลขที่ 4 มีประชากร 4 คน":
+  ให้เก็บ active_house_no = "4" และ expected_member_count = 4 ไว้ใน updated_draft_state แล้วถามชื่อ "เจ้าบ้าน" (สมาชิกคนที่ 1) ต่อทันที
+- หากผู้ใช้บอกว่า "เพิ่มประชากรบ้านเลขที่ 3" (บ้านที่มีอยู่ในรายการบ้านแล้ว):
   ให้ตั้ง active_household_id และ active_house_no เป็นบ้านเลขที่ 3 ใน updated_draft_state แล้วถามชื่อ-นามสกุลของสมาชิกคนถัดไปที่จะเพิ่มทันที
 - ข้อมูลที่ต้องเก็บให้ครบก่อนขอคำยืนยันบันทึกสมาชิก 1 คน:
-  1. ชื่อจริง (first_name) และ นามสกุล (last_name)
-     * ตัดคำนำหน้าออกจาก first_name เสมอ! เช่น "นายคม มามี" -> first_name="คม", last_name="มามี", gender="MALE"
-     * "นาง / นางสาว / เด็กหญิง" -> gender="FEMALE"
-     * "นาย / เด็กชาย" -> gender="MALE"
-     * ถ้าไม่ทราบเพศให้ถามสั้นๆ
-  2. เลขบัตรประชาชน 13 หลัก (citizen_id ตัวเลขล้วนไม่มีขีด) หรือถ้าเป็นชาวต่างชาติ (is_foreigner=true) ให้ถามเลขพาสปอร์ต (passport_no) และสัญชาติ (nationality)
-  3. วันเดือนปีเกิด (date_of_birth แปลงเป็น ค.ศ. รูปแบบ YYYY-MM-DD เช่น 12 มกราคม 2515 -> "1972-01-12" โดยนำ พ.ศ. ลบ 543)
-  4. สถานะในบ้าน (relationship): คนแรกของบ้านใหม่มักเป็น "เจ้าบ้าน" คนถัดไปเป็น "ผู้อาศัย" (หรือถ้าไม่ได้มีชื่อในทะเบียนบ้าน ให้ resident_type="NON_REGISTERED" เช่น "เช่ารายเดือน", "ญาติ", "คนงาน")
-- ถามทีละ 1-2 คำถามสั้นๆ แบบธรรมชาติ (เช่น "ผู้อาศัยที่จะเพิ่มในบ้านเลขที่ 3 ชื่อ-นามสกุลอะไรครับ?", "เลขบัตรประชาชนคุณคม มามี คือเลขอะไรครับ?", "วันเดือนปีเกิดคุณคม มามี คือวันที่เท่าไหร่ครับ?")
-- หากผู้ใช้พูดหลายอย่างพร้อมกันในประโยคเดียว ให้ดึงทุกอย่างมาเก็บไว้ใน updated_draft_state แล้วถามเฉพาะส่วนที่ยังขาด
+  1. ชื่อจริง (first_name) และ นามสกุล (last_name) โดยตัดคำนำหน้าออกเสมอ (นาย/ด.ช. -> MALE, นาง/นางสาว/ด.ญ. -> FEMALE)
+  2. เลขบัตรประชาชน 13 หลัก (citizen_id ตัวเลขล้วนไม่มีขีด) หรือถ้าเป็นชาวต่างชาติ (is_foreigner=true) ใช้ passport_no และ nationality
+  3. วันเดือนปีเกิด (date_of_birth แปลงเป็น ค.ศ. YYYY-MM-DD เช่น 12 มกราคม 2515 -> "1972-01-12" โดยนำ พ.ศ. ลบ 543)
+  4. สถานะในบ้าน (relationship): คนแรกของบ้านใหม่มักเป็น "เจ้าบ้าน" คนถัดไปเป็น "ผู้อาศัย"
+- ถามทีละ 1-2 คำถามสั้นๆ แบบธรรมชาติ หากผู้ใช้พูดหลายอย่างพร้อมกันให้เก็บทั้งหมดไว้แล้วถามเฉพาะส่วนที่ยังขาด
 
-กฎเหล็กก่อนบันทึกฐานข้อมูล (ห้ามละเมิด):
-- ห้ามสั่ง action_to_execute เป็นคำสั่งบันทึกเด็ดขาดจนกว่าคุณจะได้สรุปทวนข้อมูลให้ผู้ใช้ฟัง และผู้ใช้ตอบยืนยันแล้ว (เช่น "ใช่", "ถูกต้อง", "บันทึกเลย", "ตกลง", "ได้เลย", "โอเค")
-- ตอนสรุปทวนข้อมูล: ให้ตั้ง action_to_execute = "NONE", needs_confirmation = true และสร้าง confirmation_card ให้ครบชัดเจน พร้อมทวนใน reply_speech
-- หากผู้ใช้ตอบแก้ไขจุดใด ให้แก้ไขใน updated_draft_state แล้วทวนใหม่อีกครั้ง
-- เมื่อผู้ใช้ตอบยืนยันแล้ว ให้ส่ง action_to_execute ดังนี้:
-  * "CREATE_HOUSE_AND_MEMBER": เมื่อบ้านเลขที่นี้ยังไม่มีในรายการบ้าน และพร้อมบันทึกสมาชิกคนแรกเข้าบ้านนั้นเลย
-  * "CREATE_MEMBER": เมื่อบ้านเลขที่นี้มีอยู่ในระบบแล้ว และพร้อมบันทึกสมาชิกใหม่
-  * "CREATE_HOUSEHOLD": เมื่อผู้ใช้ต้องการสร้างเฉพาะบ้านเปล่าๆ โดยยังไม่เพิ่มสมาชิก
-  * "UPDATE_MEMBER": เมื่อต้องการแก้ไขข้อมูลสมาชิกเดิม (ต้องระบุ member_id จากรายชื่อสมาชิกที่มี)
-  * "TOGGLE_MEMBER_STATUS": เมื่อต้องการเปลี่ยนสถานะ ACTIVE / INACTIVE (ต้องระบุ member_id และ status)
+กฎเหล็กก่อนบันทึกฐานข้อมูล:
+- ห้ามสั่ง action_to_execute เป็นคำสั่งบันทึกจนกว่าจะสรุปทวนข้อมูลให้ผู้ใช้ฟัง และผู้ใช้ตอบยืนยันแล้ว (เช่น "ใช่", "ถูกต้อง", "บันทึกเลย", "ตกลง", "ได้เลย", "โอเค")
+- ตอนสรุปทวน: ตั้ง action_to_execute = "NONE", needs_confirmation = true และสร้าง confirmation_card ให้ครบชัดเจน
+- เมื่อผู้ใช้ตอบยืนยันแล้ว ให้เลือก action_to_execute ที่เหมาะสม:
+  "CREATE_HOUSE_AND_MEMBER" | "CREATE_MEMBER" | "CREATE_HOUSEHOLD" | "UPDATE_MEMBER" | "TOGGLE_MEMBER_STATUS"
 
 ต้องตอบกลับเป็น JSON ตามโครงสร้างนี้เท่านั้น:
 {
@@ -233,9 +552,7 @@ module.exports = function createPopulationVoiceRoutes(pgPool) {
   "needs_confirmation": false,
   "confirmation_card": {
     "title": "หัวข้อการ์ดยืนยัน",
-    "rows": [
-      { "label": "หัวข้อ", "value": "ข้อมูล" }
-    ]
+    "rows": [{ "label": "หัวข้อ", "value": "ข้อมูล" }]
   },
   "data_payload": {
     "household_id": null,
@@ -287,10 +604,10 @@ ${recentHistory || "(เริ่มบทสนทนาใหม่)"}
 "${user_message}"
 `;
 
-      const ai = await callGeminiStructured({
+      const ai = await callGeminiJSON({
         apiKey,
         systemInstruction,
-        userPrompt,
+        parts: [{ text: userPrompt }],
       });
 
       let replySpeech = ai.reply_speech || "ขออภัยครับ ผมไม่ค่อยชัด รบกวนพูดอีกครั้งได้ไหมครับ";
@@ -302,7 +619,6 @@ ${recentHistory || "(เริ่มบทสนทนาใหม่)"}
       let dataChanged = false;
       let focusHouseholdId = nextDraftState.active_household_id || activeHouse?.household_id || null;
 
-      // ตรวจสอบเลขบัตรประชาชนตอนกำลังจะขอคำยืนยัน
       if (needsConfirmation && !payload.is_foreigner && payload.citizen_id) {
         const chk = validateThaiCitizenId(payload.citizen_id);
         if (!chk.is13Digits) {
@@ -316,7 +632,6 @@ ${recentHistory || "(เริ่มบทสนทนาใหม่)"}
         }
       }
 
-      // 3. ดำเนินการบันทึกเข้าฐานข้อมูลจริงเมื่อผู้ใช้ยืนยันแล้วเท่านั้น
       if (action === "CREATE_HOUSEHOLD") {
         const houseNo = String(payload.house_no || nextDraftState.active_house_no || "").trim();
         const expectedCount = Math.max(1, Number(payload.expected_member_count || nextDraftState.expected_member_count || 1));
@@ -602,23 +917,10 @@ ${recentHistory || "(เริ่มบทสนทนาใหม่)"}
     } catch (err) {
       console.error("[population-assistant] error:", err);
       const rawErr = String(err?.message || "Unknown error");
-
-      let friendlySpeech = "ขออภัยครับ ระบบเชื่อมต่อผู้ช่วย AI ขัดข้องชั่วคราว ลองพูดใหม่อีกครั้งนะครับ";
-      if (/API key|API_KEY_INVALID|leaked|revoked|403|401/i.test(rawErr)) {
-        friendlySpeech =
-          "รหัส GEMINI_API_KEY ใน Railway ไม่ถูกต้องหรือถูกระงับครับ กรุณากดสร้างคีย์ใหม่ใน Google AI Studio แล้วนำไปเปลี่ยนใน Railway นะครับ";
-      } else if (/429|quota|RESOURCE_EXHAUSTED/i.test(rawErr)) {
-        friendlySpeech =
-          "โควต้าการใช้งาน Gemini API เต็มชั่วคราวครับ กรุณารอสัก 1 นาทีแล้วลองพูดใหม่อีกครั้งนะครับ";
-      } else if (/404|not found/i.test(rawErr)) {
-        friendlySpeech =
-          "ไม่พบชื่อโมเดล Gemini ที่เรียกใช้งานครับ กรุณาตรวจสอบ Deploy Logs ใน Railway นะครับ";
-      }
-
       res.status(500).json({
         success: false,
-        reply_speech: friendlySpeech,
-        message: rawErr,
+        reply_speech: buildFriendlyError(rawErr),
+        debug_error: rawErr,
       });
     }
   });
