@@ -18280,6 +18280,9 @@ const deliveryWorkflowRoutes = require('./routes/deliveryWorkflowRoutes');
 app.use('/api', deliveryWorkflowRoutes);
 deliveryWorkflowRoutes.startDeliveryAutomationWorker(pgPool);
 
+const createPopulationVoiceRoutes = require("./populationVoiceRoutes");
+app.use("/api", createPopulationVoiceRoutes(pgPool));
+
 
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
