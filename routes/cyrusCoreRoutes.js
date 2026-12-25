@@ -4,6 +4,9 @@ const https = require("https");
 const {
   ensureCommerceVoiceSchema,
   searchShopsWithDetails,
+  countOnlineRidersNear,
+  evaluateDeliveryFeasibility,
+  buildDeductionSummary,
   createCyrusVoiceOrder,
 } = require("./cyrusCommerceTool");
 
@@ -17,6 +20,16 @@ const PREFERRED_MODELS = [
 
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const ALLOWED_NAVIGATE_PATHS = new Set([
+  "/",
+  "/shop",
+  "/manage-population",
+  "/wallet",
+  "/banrao-wallet",
+  "/water-billing",
+  "/my-water-bills",
+]);
 
 const CHALLENGE_TTL_SECONDS = 90;
 const SESSION_TTL_MINUTES = 10;
@@ -66,7 +79,6 @@ function hashScryptPin(pin, salt) {
   return crypto.scryptSync(String(pin), String(salt), 64).toString("hex");
 }
 
-// ฟังก์ชันจัดชื่อเรียกแบบไม่ซ้ำคำนำหน้า (แก้บั๊ก "ผู้ใหญ่ผู้ใหญ่ เกตุ" -> "ผู้ใหญ่เกตุ")
 function formatCleanCallName(posJoined, rawName) {
   const cleanName = String(rawName || "")
     .replace(/^(ผู้ใหญ่บ้าน|ผู้ใหญ่|ผู้ช่วยผู้ใหญ่บ้าน|ผู้ช่วย|กำนัน|อสม\.?|คุณ)\s*/g, "")
@@ -492,7 +504,6 @@ function createCyrusCoreRoutes(pgPool) {
   ensureCyrusSecurityTables(pgPool);
   ensureCommerceVoiceSchema(pgPool);
 
-  // 0. ตรวจสุขภาพ
   router.get("/cyrus/security/health", async (req, res) => {
     try {
       await ensureCyrusSecurityTables(pgPool);
@@ -509,7 +520,6 @@ function createCyrusCoreRoutes(pgPool) {
     }
   });
 
-  // 1. สถานะสิทธิ์ปัจจุบัน
   router.get("/cyrus/security/status", async (req, res) => {
     try {
       await ensureCyrusSecurityTables(pgPool);
@@ -545,7 +555,6 @@ function createCyrusCoreRoutes(pgPool) {
     }
   });
 
-  // 2. ยืนยัน PIN 6 หลัก (เงียบ)
   router.post("/cyrus/security/verify-pin", async (req, res) => {
     try {
       await ensureCyrusSecurityTables(pgPool);
@@ -594,7 +603,6 @@ function createCyrusCoreRoutes(pgPool) {
     }
   });
 
-  // 3. สุ่มถามข้อมูลจริง
   router.post("/cyrus/security/challenge", async (req, res) => {
     try {
       await ensureCyrusSecurityTables(pgPool);
@@ -641,7 +649,6 @@ function createCyrusCoreRoutes(pgPool) {
     }
   });
 
-  // 4. ปิดสิทธิ์ Trust Session
   router.post("/cyrus/security/logout-session", async (req, res) => {
     try {
       const { account_id, session_token } = req.body || {};
@@ -654,7 +661,9 @@ function createCyrusCoreRoutes(pgPool) {
     }
   });
 
-  // 5. สมองกลางสนทนา "ไซรัส Zero-UI" — ค้นหาร้านจริง, เล่าสตอรี่/เมนู/โต๊ะ/รีวิว/ระยะทาง + โชว์ภาพ + สั่งซื้อ/จองโต๊ะ/นำทางด้วยเสียง!
+  // ==========================================
+  // สมองกลางสนทนา "ไซรัส Zero-UI" — ครบทั้งความเป็นไปได้จัดส่ง, ทิปไรเดอร์, สรุปหักเงินพร้อมเหตุผล, นำทางในแอป, เพลง/เสียง
+  // ==========================================
   router.post("/cyrus/chat", async (req, res) => {
     try {
       await ensureCyrusSecurityTables(pgPool);
@@ -667,9 +676,9 @@ function createCyrusCoreRoutes(pgPool) {
         pending_challenge_id = null,
         user_gps = null,
         commerce_state = {},
+        is_navigating = false,
       } = req.body || {};
 
-      const ip = req.headers["x-forwarded-for"] || req.socket?.remoteAddress || "";
       if (!isValidUuid(account_id)) {
         return res.status(400).json({ success: false, reply_speech: "กรุณาเข้าสู่ระบบก่อนคุยกับไซรัสนะคะ" });
       }
@@ -678,7 +687,41 @@ function createCyrusCoreRoutes(pgPool) {
 
       const cleanMsg = String(user_message || "").trim();
 
-      // 5.1 ตรวจคำตอบคำถามสุ่มผ่านเสียง
+      // 1) คำสั่งควบคุมเพลง เสียง แผนที่ และ GPS ทันที
+      if (/ปิดเพลง|หยุดเพลง|เลิกเปิดเพลง/i.test(cleanMsg)) {
+        return res.json({ success: true, reply_speech: "ไซรัสปิดเพลงให้เรียบร้อยแล้วค่ะ", device_action: { type: "MUSIC_STOP" } });
+      }
+      if (/เปิดเพลง|ฟังเพลง|ขอเพลง|เหงา/i.test(cleanMsg) && !/ร้านเพลง/i.test(cleanMsg)) {
+        return res.json({
+          success: true,
+          reply_speech: `เปิดเพลงบรรเลงสบายๆ คลอให้${caller.display_call_name}ฟังแล้วค่ะ อยากให้เบาเสียง เพิ่มเสียง หรือปิดเพลง บอกไซรัสได้ตลอดเลยนะคะ`,
+          device_action: { type: "MUSIC_PLAY" },
+        });
+      }
+      if (/เบาเสียง|ลดเสียง|เสียงดังไป|ค่อยหน่อย/i.test(cleanMsg)) {
+        return res.json({ success: true, reply_speech: "เบาเสียงลงให้แล้วค่ะ กำลังดีไหมคะ", device_action: { type: "VOLUME_DOWN" } });
+      }
+      if (/เพิ่มเสียง|เร่งเสียง|ดังขึ้น|เสียงเบาไป/i.test(cleanMsg)) {
+        return res.json({ success: true, reply_speech: "เพิ่มเสียงขึ้นให้เรียบร้อยแล้วค่ะ", device_action: { type: "VOLUME_UP" } });
+      }
+      if (/ปิดเสียง|เงียบเสียง/i.test(cleanMsg)) {
+        return res.json({ success: true, reply_speech: "ไซรัสปิดเสียงให้เรียบร้อยแล้วค่ะ", device_action: { type: "AUDIO_MUTE" } });
+      }
+      if (/เปิดเสียง/i.test(cleanMsg)) {
+        return res.json({ success: true, reply_speech: "เปิดเสียงกลับมาเรียบร้อยแล้วค่ะ", device_action: { type: "AUDIO_UNMUTE" } });
+      }
+      if (/หยุดนำทาง|เลิกนำทาง|ปิดแผนที่/i.test(cleanMsg)) {
+        return res.json({ success: true, reply_speech: "หยุดการนำทางให้เรียบร้อยแล้วค่ะ", device_action: { type: "STOP_IN_APP_NAV" } });
+      }
+      if (/ค้นหาตำแหน่ง|หาตำแหน่ง|อัปเดตตำแหน่ง|จับพิกัด|เปิด gps/i.test(cleanMsg)) {
+        return res.json({
+          success: true,
+          reply_speech: `กำลังค้นหาตำแหน่งปัจจุบันของ${caller.display_call_name}ให้นะคะ พอได้พิกัดแล้ว ไซรัสจะคำนวณระยะทาง ความเป็นไปได้ในการจัดส่ง และค่าส่งให้แม่นยำเลยค่ะ`,
+          device_action: { type: "REQUEST_GPS" },
+        });
+      }
+
+      // 2) ตรวจคำตอบคำถามสุ่มผ่านเสียง
       if (pending_challenge_id && isValidUuid(pending_challenge_id)) {
         const chRes = await pgPool.query(
           `SELECT * FROM cyrus_security_challenges WHERE challenge_id = $1 AND account_id = $2 AND status = 'PENDING' LIMIT 1`,
@@ -701,7 +744,7 @@ function createCyrusCoreRoutes(pgPool) {
               const s = sessRes.rows[0];
               return res.json({
                 success: true,
-                reply_speech: `ยืนยันตัวตนเรียบร้อยแล้วค่ะ ${caller.display_call_name}ใช้งานข้อมูลต่อเนื่องได้ ${SESSION_TTL_MINUTES} นาทีนะคะ ต้องการให้ไซรัสช่วยดูแลอะไรต่อดีคะ?`,
+                reply_speech: `ยืนยันตัวตนเรียบร้อยแล้วค่ะ ${caller.display_call_name}ใช้งานข้อมูลต่อเนื่องได้ ${SESSION_TTL_MINUTES} นาทีนะคะ`,
                 challenge_cleared: true,
                 session_update: { session_token: s.session_token, trust_level: s.trust_level, verified_method: "DYNAMIC_CHALLENGE", expires_at: s.expires_at },
               });
@@ -730,7 +773,7 @@ function createCyrusCoreRoutes(pgPool) {
 
       const sessCheck = session_token ? await verifyCyrusSession(pgPool, account_id, session_token, 2) : { valid: false };
 
-      // 5.2 เช็กคำสั่งที่ต้องใช้เกราะความปลอดภัย (ข้อมูลลับส่วนบุคคล/โอนเงิน)
+      // 3) เกราะความปลอดภัยสำหรับข้อมูลลับ/โอนเงิน
       const isSensitivePersonal =
         /(โอนเงิน|ยอดเงินในกระเป๋า|ดูข้อมูลลูกบ้าน|ประชากรคนไหน|สมัครแพ็กเกจ|เปิดบัญชี|ประวัติสุขภาพ|อสม)/i.test(cleanMsg);
       if (isSensitivePersonal && !sessCheck.valid) {
@@ -745,22 +788,57 @@ function createCyrusCoreRoutes(pgPool) {
         });
       }
 
+      // 4) บังคับค้นหาตำแหน่งก่อนหากยังไม่มี GPS
+      const hasGps = Boolean(user_gps && Number.isFinite(Number(user_gps.lat)) && Number.isFinite(Number(user_gps.lng)));
+      const needsLocation = /(ใกล้ฉัน|แถวนี้|ค้นหาร้าน|หาร้าน|นำทาง|พาไป|กี่กิโล|ค่าส่ง|จัดส่ง|ส่งได้ไหม)/i.test(cleanMsg);
+      if (!hasGps && needsLocation) {
+        return res.json({
+          success: true,
+          reply_speech: `ก่อนจะค้นหาร้าน วิเคราะห์ความเป็นไปได้ในการจัดส่ง และคำนวณค่าส่งให้แม่นยำ ไซรัสขออนุญาตค้นหาตำแหน่งปัจจุบันของ${caller.display_call_name}ก่อนนะคะ หากหน้าจอมือถือเด้งถามสิทธิ์ตำแหน่ง กดอนุญาตได้เลยค่ะ`,
+          device_action: { type: "REQUEST_GPS", auto_retry_message: cleanMsg },
+        });
+      }
+
       const apiKey = String(process.env.GEMINI_API_KEY || "").trim();
       if (!apiKey) return res.status(500).json({ success: false, reply_speech: "ระบบยังไม่ได้ตั้งค่า GEMINI_API_KEY ค่ะ" });
 
-      // 5.3 ดึงข้อมูลร้านค้าจริงในชุมชน + เมนู + ระยะทางจาก GPS สดทุกครั้ง เพื่อให้ไซรัสตอบได้แม่นและโชว์ภาพได้ทันที!
-      const liveShops = await searchShopsWithDetails(pgPool, {
+      const { shops: liveShops, feeCfg } = await searchShopsWithDetails(pgPool, {
         keyword: cleanMsg,
-        userLat: user_gps?.lat ?? null,
-        userLng: user_gps?.lng ?? null,
+        userLat: hasGps ? Number(user_gps.lat) : null,
+        userLng: hasGps ? Number(user_gps.lng) : null,
         limit: 8,
       });
 
       const currentCart = Array.isArray(commerce_state?.cart) ? commerce_state.cart : [];
       const activeShopId = commerce_state?.active_shop_id || null;
-      const activeShop = liveShops.find((s) => s.shop_id === activeShopId) || null;
+      const currentFulfillment = commerce_state?.fulfillment_type || "DELIVERY";
+      const currentTipAmount = Number(commerce_state?.tip_amount || 0);
+      const tipAskedAlready = Boolean(commerce_state?.tip_asked);
 
-      // ย่อข้อมูลส่งให้ Gemini (แต่เก็บ URL รูปภาพจริงไว้ฝั่ง Server เพื่อประกอบ Visual Stage 100% แม่นยำ)
+      const activeShop = liveShops.find((s) => s.shop_id === activeShopId) || null;
+      const ridersInfo = activeShop
+        ? await countOnlineRidersNear(pgPool, activeShop.lat, activeShop.lng, feeCfg.default_radius_km)
+        : await countOnlineRidersNear(pgPool, null, null, feeCfg.default_radius_km);
+
+      const currentFeasibility = activeShop
+        ? evaluateDeliveryFeasibility({
+            shop: activeShop,
+            items: currentCart.length > 0 ? currentCart : activeShop.menu_items.slice(0, 3),
+            feeCfg,
+            ridersInfo,
+          })
+        : null;
+
+      const currentDeduction = activeShop && currentCart.length > 0
+        ? buildDeductionSummary({
+            items: currentCart,
+            shop: activeShop,
+            fulfillmentType: currentFulfillment,
+            tipAmount: currentTipAmount,
+            feeCfg,
+          })
+        : null;
+
       const shopsSummaryForAI = liveShops.map((s) => ({
         shop_id: s.shop_id,
         shop_name: s.shop_name,
@@ -774,15 +852,26 @@ function createCyrusCoreRoutes(pgPool) {
         available_tables: s.available_tables,
         rating_avg: s.rating_avg,
         review_count: s.review_count,
-        recent_reviews: s.recent_reviews.map((r) => `${r.rating}ดาว: ${r.comment || ""}`),
         active_queue_count: s.active_queue_count,
+        next_queue_number: s.next_queue_number,
         estimated_wait_minutes: s.estimated_wait_minutes,
-        phone: s.phone,
+        estimated_delivery_fee: s.estimated_delivery_fee,
+        estimated_delivery_minutes: s.estimated_delivery_minutes,
+        buyer_service_fee: s.buyer_service_fee,
+        delivery_feasibility_preview: evaluateDeliveryFeasibility({
+          shop: s,
+          items: s.menu_items.slice(0, 3),
+          feeCfg,
+          ridersInfo,
+        }),
         menu_items: s.menu_items.map((m) => ({
           item_id: m.item_id,
           item_name: m.item_name,
           price: m.price,
-          description: m.description,
+          allow_delivery: m.allow_delivery,
+          stock_label: m.stock_label,
+          quality_grade: m.quality_grade,
+          quality_note: m.quality_note,
         })),
       }));
 
@@ -792,48 +881,52 @@ function createCyrusCoreRoutes(pgPool) {
         .join("\n");
 
       const systemInstruction = `
-คุณคือ "ไซรัส" (Cyrus) ผู้ช่วย AI หญิงยุค Zero-UI / แว่นตา VR ของชุมชน "บ้านเรา (Banrao)"
-บุคลิกและกติกาภาษา:
+คุณคือ "ไซรัส" (Cyrus) ผู้ช่วย AI หญิงยุค Zero-UI ของชุมชน "บ้านเรา (Banrao)"
+บุคลิกและภาษา:
 - เป็นผู้หญิง แทนตัวเองว่า "ไซรัส" เสมอ (ห้ามใช้ "ผม" หรือ "ครับ" เด็ดขาด!)
-- ใช้คำลงท้ายสุภาพผู้หญิงถูกหลัก: บอกเล่า "ค่ะ", คำถาม "คะ", อ่อนโยน "นะคะ" (ห้ามเขียน "นะค่ะ")
-- เรียกผู้ใช้ว่า "${caller.display_call_name}" พูดคุยมีชีวิตชีวา ชวนซื้อ ชวนคุย กระชับเหมือนเพื่อนรู้ใจ
+- ใช้คำลงท้ายสุภาพผู้หญิงให้ถูกหลัก: บอกเล่า "ค่ะ", คำถาม "คะ", อ่อนโยน "นะคะ" (ห้ามเขียน "นะค่ะ")
+- เรียกผู้ใช้ว่า "${caller.display_call_name}" อบอุ่น ซื่อสัตย์ ตรงไปตรงมาเหมือนผู้ช่วยคู่ใจ
 
-กติกาการแนะนำร้านค้า / อาหาร / สินค้า (Zero-UI Visual Concierge):
-1. ห้ามตอบไล่ให้ผู้ใช้ไปกดดูเอง! ให้ใช้ข้อมูลร้านจริงในรายการ shopsSummaryForAI ด้านล่างพูดแนะนำเลยทันที พร้อมสั่งแสดงภาพบนจอผ่าน "visual_mode"!
-2. เมื่อผู้ใช้ถามหาร้าน (เช่น "ค้นหาร้านอาหาร", "มีร้านกาแฟไหม", "อยากกินส้มตำ", "ซื้อผักสด"):
-   - ตั้ง visual_mode = "SHOP_LIST" และใส่ shop_ids ที่แนะนำลงใน visual_shop_ids
-   - พูดแนะนำร้านที่ใกล้ที่สุด 2–3 ร้าน บอก **ชื่อร้าน, ประเภทร้าน, ระยะทางกี่ กม., จุดเด่น/สตอรี่สั้นๆ, รีวิว/คิวรอ, บริการนั่งทาน/จัดส่ง** แล้วถามต่อว่าอยากดูเมนูร้านไหน หรือให้นำทางไปร้านไหนดีคะ
-3. เมื่อผู้ใช้เจาะจงถามถึงร้านใดร้านหนึ่ง (เช่น "แนะนำร้านสเต็กยายมัทหน่อย", "ร้านส้มตำมีอะไรขายบ้าง"):
-   - ตั้ง visual_mode = "SHOP_DETAIL" และ focus_shop_id = shop_id ของร้านนั้น
-   - เล่าให้ครบตรงประเภทร้าน: **ความเป็นมา/สตอรี่ของร้าน, รายการอาหาร/สินค้าและราคา, รีวิวจากลูกค้า, คิวรอตอนนี้, จำนวนโต๊ะและโต๊ะว่าง (กรณีร้านอาหารที่มีข้อมูลโต๊ะ), บริการส่งหรือรับเอง, ระยะทางกี่ กม.** แล้วถามว่าอยากใส่เมนูไหนลงตะกร้า จองโต๊ะ หรือให้นำทางไปร้านเลยไหมคะ
-4. เมื่อผู้ใช้สั่ง "ใส่ตะกร้า" หรือ "เอา... 2 จาน" หรือ "เพิ่ม..." หรือ "ลบ...ออกจากตะกร้า":
-   - ตั้ง visual_mode = "CART_CHECKOUT", focus_shop_id = shop_id ของร้านนั้น และส่ง cart_updates เป็นรายการสินค้าล่าสุดในตะกร้า [{ item_id, item_name, price, quantity }]
-   - ทวนรายการในตะกร้าและยอดรวม แล้วถามว่าจะเพิ่มอะไรอีก หรือให้คิดเงินเลยดีคะ
-5. เมื่อผู้ใช้สั่ง "คิดเงิน / สั่งเลย / จ่ายเงิน / จองโต๊ะ":
-   - ถามรายละเอียดการรับสินค้าให้ครบก่อนบันทึกจริง:
-     * **มารับเอง (PICKUP):** มารับวันไหน เวลากี่โมง และใครเป็นคนมารับ
-     * **จัดส่ง (DELIVERY):** เช็กว่าร้านมีบริการส่ง (has_delivery) หรือไม่ และขอจุดส่ง/ที่อยู่
-     * **ทานที่ร้าน / จองโต๊ะ (DINE_IN):** มากันกี่คน (party_size) และมากี่โมง
-   - เมื่อผู้ใช้แจ้งครบและยืนยันสั่ง/จองแล้ว ("ใช่ / สั่งเลย / ยืนยัน / จองเลย") ให้ตั้ง action_to_execute = "CONFIRM_VOICE_ORDER" พร้อมกรอก order_payload ให้ครบ!
-6. หากผู้ใช้สั่ง "นำทางไปร้าน..." ให้ตั้ง action_to_execute = "OPEN_MAP" และ focus_shop_id ของร้านนั้น
-7. หากผู้ใช้สั่ง "โทรหาร้าน..." ให้ตั้ง action_to_execute = "CALL_SHOP" และ focus_shop_id ของร้านนั้น
+กฎเหล็ก 4 ข้อสำหรับการสั่งซื้อและการจัดส่ง (สำคัญมาก ต้องทำครบทุกข้อ!):
+1. **วิเคราะห์ความเป็นไปได้ในการจัดส่งเสมอ (ดูจาก delivery_feasibility_preview / currentFeasibility):**
+   - ตัวอย่าง: หากสั่ง **กาแฟเย็น / ชาเย็น / ไอศกรีม** แล้วร้านอยู่ไกล (level = "RISKY_WITH_ADVICE" หรือ "NOT_RECOMMENDED") ต้องเตือนผู้ใช้อย่างจริงใจทันที! เช่น *"ร้านนี้อยู่ห่าง ... กม. ใช้เวลาส่งประมาณ ... นาที น้ำแข็งอาจละลายและรสชาติกาแฟจะจืดลงนะคะ แนะนำให้แจ้งร้านแยกน้ำแข็ง หรือให้ไซรัสช่วยหาร้านกาแฟที่ใกล้กว่าดีไหมคะ?"*
+   - หากมีไรเดอร์ออนไลน์ 0 คน ต้องบอกตามตรงว่าตอนนี้อาจไม่มีไรเดอร์ใกล้เคียง อาจรอนานหรือแนะนำมารับเอง
+2. **ชวนดูรายละเอียดสินค้าก่อนนำทาง:**
+   - เมื่อพูดถึงร้านใด ให้ตั้ง visual_mode = "SHOP_DETAIL", แนะนำสตอรี่ เมนู ราคา เกรด จำนวนสินค้า ค่าส่ง เวลาส่ง คิวถัดไป และถามว่าสนใจดูเมนูไหน สั่งส่ง มารับเอง จองโต๊ะ หรือให้นำทางในแอป
+   - เมื่อผู้ใช้ยืนยันต้องการเดินทาง ให้ส่ง action_to_execute = "START_IN_APP_NAV" (ห้ามออกนอกแอป และตั้ง navigate_to = null)
+3. **เรื่อง "ทิปคนขับ" สำหรับบริการจัดส่ง (DELIVERY) — ห้ามลืมเด็ดขาด!**
+   - เมื่อผู้ใช้สั่งคิดเงินแบบ **จัดส่ง (DELIVERY)** และยังไม่ได้แจ้งเรื่องทิป (tip_asked = false):
+     * ห้ามเพิ่งส่ง action_to_execute = "CONFIRM_VOICE_ORDER"!
+     * ให้ตั้ง visual_mode = "CART_CHECKOUT", ตั้ง order_payload.fulfillment_type = "DELIVERY", ตั้ง tip_asked = true
+     * พูดถามอย่างสุภาพว่า: *"สำหรับบริการจัดส่งรอบนี้ ${caller.display_call_name}ต้องการให้ทิปเพิ่มเป็นกำลังใจให้พี่ไรเดอร์ไหมคะ ถ้าให้ ต้องการให้กี่บาทดีคะ เช่น 10 บาท 20 บาท หรือถ้าไม่สะดวกให้ก็ไม่เป็นไรเลยนะคะ ยอดทิปส่งตรงถึงคนขับร้อยเปอร์เซ็นต์ค่ะ"*
+4. **สรุปแจ้งยอดการหักเงินครบทุกบรรทัด + อธิบายว่า "ทำไมต้องหัก" ก่อนยืนยันสั่งซื้อ:**
+   - พอผู้ใช้ตอบเรื่องทิปแล้ว (เช่น "ไม่ให้ทิป", "ให้ทิป 20 บาท") ให้ตั้ง visual_mode = "CART_CHECKOUT", ใส่ tip_amount ที่ผู้ใช้ระบุ แล้วพูดสรุปการหักเงินให้ครบทุกบรรทัดพร้อมเหตุผลชัดเจน:
+     * ค่าอาหาร/สินค้า ... บาท (ชำระให้ร้านค้าและคุ้มครองคำสั่งซื้อจนกว่าจะได้รับของครบ)
+     * ค่าจัดส่ง ... บาท (คำนวณจากระยะทาง ... กม. เพื่อเป็นค่าน้ำมันและค่าแรงพี่ไรเดอร์)
+     * ค่าบริการระบบ ... บาท (ถ้ามี > 0 เพื่อดูแลระบบและคุ้มครองคำสั่งซื้อ)
+     * ทิปพี่ไรเดอร์ ... บาท (ส่งตรงถึงคนขับ 100%)
+     * **รวมยอดที่จะหักทั้งหมด ... บาท** พร้อมถามยืนยัน *"ตรวจสอบยอดหักบนหน้าจอแล้ว ยืนยันสั่งซื้อและหักยอดเลยไหมคะ?"*
+   - เมื่อผู้ใช้ตอบยืนยัน ("ใช่ / ยืนยัน / สั่งเลย / หักเลย") จึงค่อยส่ง action_to_execute = "CONFIRM_VOICE_ORDER"
 
 ตอบกลับเป็น JSON เท่านั้น:
 {
-  "reply_speech": "คำพูดภาษาไทยแบบผู้หญิงที่อบอุ่น น่าฟัง ชวนใช้งาน",
-  "action_to_execute": "NONE" | "CONFIRM_VOICE_ORDER" | "OPEN_MAP" | "CALL_SHOP",
-  "visual_mode": "NONE" | "SHOP_LIST" | "SHOP_DETAIL" | "CART_CHECKOUT",
+  "reply_speech": "คำพูดภาษาไทยแบบผู้หญิงที่อบอุ่น ซื่อสัตย์ ครบถ้วน",
+  "action_to_execute": "NONE" | "START_IN_APP_NAV" | "CONFIRM_VOICE_ORDER" | "CALL_SHOP",
+  "visual_mode": "NONE" | "SHOP_LIST" | "SHOP_DETAIL" | "PRODUCT_DETAIL" | "CART_CHECKOUT",
   "visual_shop_ids": [],
   "focus_shop_id": null,
+  "focus_item_id": null,
   "cart_updates": null,
+  "tip_asked": false,
   "order_payload": {
     "shop_id": null,
-    "fulfillment_type": "PICKUP",
+    "fulfillment_type": "DELIVERY" | "PICKUP" | "DINE_IN",
+    "tip_amount": 0,
     "party_size": null,
     "scheduled_time_text": "",
     "receiver_name": "",
     "delivery_address": "",
-    "payment_method": "PAY_AT_SHOP",
+    "payment_method": "WALLET" | "PAY_AT_SHOP",
     "note": ""
   },
   "navigate_to": null
@@ -841,16 +934,20 @@ function createCyrusCoreRoutes(pgPool) {
 `;
 
       const userPrompt = `
-ผู้ใช้งาน: ${caller.display_call_name} (กำลังเปิดหน้า: ${page_path})
-พิกัด GPS ผู้ใช้: ${user_gps?.lat ? `${user_gps.lat}, ${user_gps.lng}` : "ยังไม่มีพิกัด"}
-ร้านที่กำลังดูอยู่ขณะนี้: ${activeShop ? `${activeShop.shop_name} (${activeShop.shop_id})` : "ยังไม่ได้เจาะจงร้าน"}
-ตะกร้าสินค้าปัจจุบัน: ${JSON.stringify(currentCart)}
+ผู้ใช้งาน: ${caller.display_call_name} (หน้า: ${page_path} | กำลังนำทาง: ${is_navigating ? "ใช่" : "ไม่ใช่"})
+พิกัด GPS: ${hasGps ? `${user_gps.lat}, ${user_gps.lng}` : "ยังไม่มี"}
+ร้านที่กำลังดู: ${activeShop ? `${activeShop.shop_name} (${activeShop.shop_id})` : "ยังไม่ได้เลือก"}
+ตะกร้าปัจจุบัน: ${JSON.stringify(currentCart)}
+รูปแบบการรับปัจจุบัน: ${currentFulfillment} | ทิปปัจจุบัน: ${currentTipAmount} บาท | เคยถามเรื่องทิปแล้วหรือยัง: ${tipAskedAlready ? "ถามแล้ว" : "ยังไม่เคยถาม"}
+ผลวิเคราะห์ความเป็นไปได้ในการจัดส่งของตะกร้านี้: ${JSON.stringify(currentFeasibility)}
+ใบสรุปยอดหักเงินปัจจุบัน: ${JSON.stringify(currentDeduction)}
+อัตราค่าส่งของระบบ: เริ่มต้น ${feeCfg.base_fee} บาท + กม.ละ ${feeCfg.per_km_fee} บาท | ค่าบริการระบบ ${feeCfg.buyer_service_fee} บาท | รัศมีอาหาร ${feeCfg.food_radius_km} กม.
 
-ข้อมูลร้านค้าและเมนูจริงในระบบบ้านเราขณะนี้ (${shopsSummaryForAI.length} ร้าน):
+ข้อมูลร้านค้าและเมนูจริง (${shopsSummaryForAI.length} ร้าน):
 ${JSON.stringify(shopsSummaryForAI)}
 
-ประวัติการสนทนาล่าสุด:
-${recentHistory || "(เริ่มบทสนทนาใหม่)"}
+ประวัติการคุยล่าสุด:
+${recentHistory || "(เริ่มใหม่)"}
 
 คำพูดล่าสุดของ${caller.display_call_name}:
 "${cleanMsg}"
@@ -864,7 +961,6 @@ ${recentHistory || "(เริ่มบทสนทนาใหม่)"}
       const focusShopId = ai.focus_shop_id || activeShopId || null;
       const focusedShop = liveShops.find((s) => s.shop_id === focusShopId) || null;
 
-      // อัปเดตตะกร้าสินค้า (แนบรูปสินค้าจริงจากฐานข้อมูลให้ครบทุกชิ้น!)
       let nextCart = currentCart;
       if (Array.isArray(ai.cart_updates)) {
         const allItems = liveShops.flatMap((s) =>
@@ -882,12 +978,43 @@ ${recentHistory || "(เริ่มบทสนทนาใหม่)"}
               price: Number(matchedItem?.price ?? c.price ?? 0),
               quantity: Math.max(1, parseInt(c.quantity || 1, 10)),
               image_url: matchedItem?.image_url || "",
+              allow_delivery: matchedItem?.allow_delivery !== false,
             };
           })
           .filter((x) => x.item_name);
       }
 
-      // ประกอบ Visual Stage (ข้อมูลภาพสำหรับโหมด Zero-UI / VR)
+      const nextFulfillment = ai.order_payload?.fulfillment_type
+        ? String(ai.order_payload.fulfillment_type).toUpperCase()
+        : currentFulfillment;
+      const nextTipAmount =
+        ai.order_payload?.tip_amount !== undefined && ai.order_payload?.tip_amount !== null
+          ? Math.max(0, Number(ai.order_payload.tip_amount) || 0)
+          : currentTipAmount;
+      const nextTipAsked = Boolean(ai.tip_asked) || tipAskedAlready || /ทิป|ไม่ให้ทิป/i.test(cleanMsg);
+
+      // คำนวณ Feasibility + Deduction Summary ล่าสุดของร้านและตะกร้านี้
+      const nextRidersInfo = focusedShop
+        ? await countOnlineRidersNear(pgPool, focusedShop.lat, focusedShop.lng, feeCfg.default_radius_km)
+        : ridersInfo;
+      const nextFeasibility = focusedShop
+        ? evaluateDeliveryFeasibility({
+            shop: focusedShop,
+            items: nextCart.length > 0 ? nextCart : focusedShop.menu_items.slice(0, 3),
+            feeCfg,
+            ridersInfo: nextRidersInfo,
+          })
+        : null;
+      const nextDeduction = focusedShop && nextCart.length > 0
+        ? buildDeductionSummary({
+            items: nextCart,
+            shop: focusedShop,
+            fulfillmentType: nextFulfillment,
+            tipAmount: nextTipAmount,
+            feeCfg,
+          })
+        : null;
+
       let visualStage = null;
       let deviceAction = null;
 
@@ -895,63 +1022,82 @@ ${recentHistory || "(เริ่มบทสนทนาใหม่)"}
         const ord = ai.order_payload || {};
         const targetShop = liveShops.find((s) => s.shop_id === (ord.shop_id || focusShopId)) || focusedShop;
         if (targetShop) {
+          const finalFulfill = String(ord.fulfillment_type || nextFulfillment || "PICKUP").toUpperCase();
+          const finalDed = buildDeductionSummary({
+            items: nextCart,
+            shop: targetShop,
+            fulfillmentType: finalFulfill,
+            tipAmount: nextTipAmount,
+            feeCfg,
+          });
+
           const savedOrder = await createCyrusVoiceOrder(pgPool, {
             shop_id: targetShop.shop_id,
             shop_name: targetShop.shop_name,
             buyer_account_id: account_id,
             buyer_name: caller.full_name,
-            fulfillment_type: ord.fulfillment_type || "PICKUP",
+            fulfillment_type: finalFulfill,
             items: nextCart,
+            delivery_fee_amount: finalDed.delivery_fee_amount,
+            buyer_service_fee: finalDed.buyer_service_fee,
+            tip_amount: finalDed.tip_amount,
+            delivery_feasibility: nextFeasibility,
+            queue_no_assigned: targetShop.next_queue_number || 1,
             party_size: ord.party_size || null,
             scheduled_time_text: ord.scheduled_time_text || "",
             receiver_name: ord.receiver_name || caller.full_name,
             delivery_address: ord.delivery_address || "",
-            delivery_lat: user_gps?.lat ?? null,
-            delivery_lng: user_gps?.lng ?? null,
+            delivery_lat: hasGps ? Number(user_gps.lat) : null,
+            delivery_lng: hasGps ? Number(user_gps.lng) : null,
             payment_method: ord.payment_method || "PAY_AT_SHOP",
             note: ord.note || "",
           });
           nextCart = [];
           visualStage = {
             mode: "BOOKING_CONFIRMED",
-            title: "ยืนยันรายการเรียบร้อยแล้วค่ะ!",
             order: savedOrder,
+            deduction: finalDed,
             shop: targetShop,
           };
-          const fulfillLabel =
-            savedOrder.fulfillment_type === "DINE_IN"
-              ? `จองโต๊ะทานที่ร้านสำหรับ ${savedOrder.party_size || "-"} ท่าน`
-              : savedOrder.fulfillment_type === "DELIVERY"
-              ? "จัดส่งถึงที่อยู่ของคุณ"
-              : "มารับเองที่ร้าน";
-          replySpeech = `ไซรัสยืนยันรายการให้เรียบร้อยแล้วค่ะ หมายเลขอ้างอิง ${savedOrder.order_ref} ที่ร้าน${targetShop.shop_name} แบบ${fulfillLabel} ${savedOrder.scheduled_time_text ? `เวลา ${savedOrder.scheduled_time_text}` : ""} ยอดรวม ${Number(savedOrder.subtotal_amount || 0).toLocaleString()} บาทค่ะ ต้องการให้ไซรัสเปิดแผนที่นำทางไปร้านให้เลยไหมคะ?`;
+          replySpeech = `ไซรัสยืนยันรายการให้เรียบร้อยแล้วค่ะ หมายเลขอ้างอิง ${savedOrder.order_ref} ได้คิวที่ ${savedOrder.queue_no_assigned} ที่ร้าน${targetShop.shop_name} ยอดหักสุทธิทั้งหมด ${Number(savedOrder.grand_total_amount || 0).toLocaleString()} บาท ${Number(savedOrder.tip_amount) > 0 ? `(รวมทิปให้พี่ไรเดอร์ ${Number(savedOrder.tip_amount)} บาทแล้ว)` : ""} ค่ะ ต้องการให้ไซรัสเปิดเพลงคลอระหว่างรอไหมคะ?`;
         }
-      } else if (action === "OPEN_MAP" && focusedShop?.map_url) {
-        deviceAction = { type: "OPEN_URL", url: focusedShop.map_url, label: `นำทางไป ${focusedShop.shop_name}` };
-        visualStage = { mode: "SHOP_DETAIL", shop: focusedShop };
+      } else if (action === "START_IN_APP_NAV" && focusedShop) {
+        visualStage = { mode: "IN_APP_NAV", shop: focusedShop };
+        deviceAction = { type: "START_IN_APP_NAV", shop: focusedShop };
       } else if (action === "CALL_SHOP" && focusedShop?.phone) {
-        deviceAction = { type: "CALL_PHONE", phone: focusedShop.phone, label: `โทรหา ${focusedShop.shop_name}` };
-        visualStage = { mode: "SHOP_DETAIL", shop: focusedShop };
+        deviceAction = { type: "CALL_PHONE", phone: focusedShop.phone };
+        visualStage = { mode: "SHOP_DETAIL", shop: focusedShop, feasibility: nextFeasibility };
+      } else if (visualMode === "PRODUCT_DETAIL" && focusedShop) {
+        const pickedItem =
+          focusedShop.menu_items.find((m) => m.item_id === ai.focus_item_id) ||
+          focusedShop.menu_items[0] ||
+          null;
+        const itemFeas = pickedItem
+          ? evaluateDeliveryFeasibility({ shop: focusedShop, items: [pickedItem], feeCfg, ridersInfo: nextRidersInfo })
+          : nextFeasibility;
+        visualStage = { mode: "PRODUCT_DETAIL", shop: focusedShop, item: pickedItem, feasibility: itemFeas };
       } else if (visualMode === "CART_CHECKOUT") {
-        const subtotal = nextCart.reduce((s, it) => s + Number(it.price || 0) * Number(it.quantity || 1), 0);
         visualStage = {
           mode: "CART_CHECKOUT",
           shop: focusedShop,
           cart: nextCart,
-          subtotal,
+          fulfillment_type: nextFulfillment,
+          tip_amount: nextTipAmount,
+          feasibility: nextFeasibility,
+          deduction: nextDeduction,
         };
       } else if (visualMode === "SHOP_DETAIL" && focusedShop) {
-        visualStage = { mode: "SHOP_DETAIL", shop: focusedShop };
+        visualStage = { mode: "SHOP_DETAIL", shop: focusedShop, feasibility: nextFeasibility };
       } else if (visualMode === "SHOP_LIST" || (/(ร้าน|อาหาร|กาแฟ|กิน|ซื้อ|ใกล้ฉัน)/i.test(cleanMsg) && liveShops.length > 0)) {
         const pickedIds = Array.isArray(ai.visual_shop_ids) && ai.visual_shop_ids.length > 0 ? ai.visual_shop_ids : null;
-        const shopsToShow = pickedIds
-          ? liveShops.filter((s) => pickedIds.includes(s.shop_id))
-          : liveShops.slice(0, 6);
-        visualStage = {
-          mode: "SHOP_LIST",
-          shops: shopsToShow.length > 0 ? shopsToShow : liveShops.slice(0, 6),
-        };
+        const shopsToShow = pickedIds ? liveShops.filter((s) => pickedIds.includes(s.shop_id)) : liveShops.slice(0, 6);
+        visualStage = { mode: "SHOP_LIST", shops: shopsToShow.length > 0 ? shopsToShow : liveShops.slice(0, 6) };
       }
+
+      const safeNavigateTo =
+        typeof ai.navigate_to === "string" && ALLOWED_NAVIGATE_PATHS.has(ai.navigate_to.trim())
+          ? ai.navigate_to.trim()
+          : null;
 
       res.json({
         success: true,
@@ -960,9 +1106,12 @@ ${recentHistory || "(เริ่มบทสนทนาใหม่)"}
         commerce_state: {
           active_shop_id: focusedShop?.shop_id || focusShopId || null,
           cart: nextCart,
+          fulfillment_type: nextCart.length === 0 ? "DELIVERY" : nextFulfillment,
+          tip_amount: nextCart.length === 0 ? 0 : nextTipAmount,
+          tip_asked: nextCart.length === 0 ? false : nextTipAsked,
         },
         device_action: deviceAction,
-        navigate_to: ai.navigate_to || null,
+        navigate_to: safeNavigateTo,
       });
     } catch (err) {
       console.error("[cyrus/chat] error:", err);

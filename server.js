@@ -16118,8 +16118,390 @@ app.get('/api/shops/checkout-context', async (req, res) => {
         return res.status(500).json({ success: false, message: err.message });
     }
 });
+// =========================================================================
+// [SHOP-ESCROW-HELPER] ประเมินความเป็นไปได้จัดส่ง (กาแฟเย็น/อาหารร้อน/ไรเดอร์) + สร้างใบอธิบายยอดหักเงิน
+// =========================================================================
+function calcShopDistanceKm(lat1, lng1, lat2, lng2) {
+    const a1 = Number(lat1), o1 = Number(lng1), a2 = Number(lat2), o2 = Number(lng2);
+    if ([a1, o1, a2, o2].some((v) => !Number.isFinite(v) || v === 0)) return null;
+    const R = 6371;
+    const toRad = (d) => (d * Math.PI) / 180;
+    const dLat = toRad(a2 - a1);
+    const dLng = toRad(o2 - o1);
+    const a =
+        Math.sin(dLat / 2) ** 2 +
+        Math.cos(toRad(a1)) * Math.cos(toRad(a2)) * Math.sin(dLng / 2) ** 2;
+    return Number((2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))).toFixed(2));
+}
 
-// 2. สร้างคำสั่งซื้อ + หักเงินจาก Wallet พักไว้ที่ locked_balance (Escrow) + รันคิว + สร้าง QR Token
+async function analyzeShopOrderFeasibility(client, {
+    shop,
+    verifiedItems = [],
+    fulfillmentType = 'DELIVERY',
+    distanceKm = null,
+    estimatedTravelMinutes = 0,
+    deliveryFee = 0,
+    shipCfg = {},
+    prepMinutes = 15,
+    packMinutes = 5
+}) {
+    if (fulfillmentType !== 'DELIVERY') {
+        return {
+            level: 'FEASIBLE',
+            can_deliver: true,
+            headline: fulfillmentType === 'DINE_IN' ? 'ทานที่ร้าน — สะดวกพร้อมให้บริการ' : 'มารับเองที่ร้าน — ไม่มีค่าจัดส่ง',
+            reasons: [],
+            suggestion: ''
+        };
+    }
+
+    const combinedText = [
+        ...verifiedItems.map((i) => `${i.item_name || ''} ${i.description || ''}`),
+        shop.shop_type_name || '',
+        shop.shop_name || ''
+    ].join(' ').toLowerCase();
+
+    let sensitivity = {
+        group: 'DRY_GENERAL',
+        label: 'สินค้าทั่วไป / ของชำ / ของใช้',
+        safe_km: 15,
+        max_km: Number(shipCfg.freight_radius_km || 30),
+        advice: 'สินค้าทนต่อการขนส่ง สามารถจัดส่งตามระยะทางได้ปกติค่ะ'
+    };
+
+    if (/(กาแฟ|คาเฟ่|เอสเปรสโซ|อเมริกาโน|ลาเต้|คาปูชิโน|มัทฉะ|ชาเย็น|ชาเขียว|ชาไทย|ชานม|ไข่มุก|โกโก้|นมเย็น|น้ำปั่น|สมูทตี้|ไอศกรีม|ไอติม|บิงซู|น้ำแข็งไส|coffee|cafe|ice)/i.test(combinedText)) {
+        sensitivity = {
+            group: 'COLD_MELTING',
+            label: 'เครื่องดื่มเย็น / กาแฟ / ของละลายง่าย',
+            safe_km: 3.5,
+            max_km: Math.min(8, Number(shipCfg.food_radius_km || 10)),
+            advice: 'แนะนำพิมพ์หมายเหตุแจ้งร้าน "แยกน้ำแข็ง/แยกช็อต" เพื่อไม่ให้น้ำแข็งละลายจนเสียรสชาติค่ะ'
+        };
+    } else if (/(ก๋วยเตี๋ยว|บะหมี่|ราเมง|เย็นตาโฟ|สุกี้|ต้มยำ|ต้มแซ่บ|แกง|สเต็ก|ของทอด|ไก่ทอด|เฟรนช์ฟราย|หมูกระทะ|ชาบู)/i.test(combinedText)) {
+        sensitivity = {
+            group: 'HOT_SOUP_CRISPY',
+            label: 'อาหารร้อน / เมนูเส้น / ของทอด',
+            safe_km: 5,
+            max_km: Math.min(12, Number(shipCfg.food_radius_km || 12)),
+            advice: 'แนะนำแจ้งร้านแยกน้ำซุปหรือแยกซอส เพื่อให้เส้นไม่อืดและยังคงความอร่อยค่ะ'
+        };
+    } else if (/(อาหาร|ข้าว|ส้มตำ|ยำ|กะเพรา|ผัด|กับข้าว|ผลไม้|ผักสด|เนื้อสด)/i.test(combinedText)) {
+        sensitivity = {
+            group: 'FRESH_FOOD',
+            label: 'อาหารสด / อาหารปรุงสุก',
+            safe_km: 6,
+            max_km: Number(shipCfg.food_radius_km || 15),
+            advice: 'จัดส่งได้ตามปกติ ระยะเวลาขึ้นอยู่กับคิวร้านและระยะทางค่ะ'
+        };
+    }
+
+    // เช็กจำนวนไรเดอร์ออนไลน์จริงในพื้นที่
+    let nearbyOnlineRiders = 0;
+    try {
+        const maxRad = Number(shipCfg.default_radius_km || 15);
+        const rRes = await client.query(`
+            SELECT COALESCE(live_lat, current_lat) AS lat, COALESCE(live_lng, current_lng) AS lng
+            FROM shipper_profiles
+            WHERE COALESCE(is_online, FALSE) = TRUE
+              AND COALESCE(UPPER(approval_status), 'APPROVED') = 'APPROVED'
+        `);
+        nearbyOnlineRiders = (rRes.rows || []).filter((r) => {
+            const d = calcShopDistanceKm(shop.lat, shop.lng, r.lat, r.lng);
+            return d === null || d <= maxRad;
+        }).length;
+    } catch {}
+
+    const totalEstMin = Number(prepMinutes) + Number(packMinutes) + Number(estimatedTravelMinutes || 10);
+    const reasons = [];
+    let level = 'FEASIBLE';
+    let canDeliver = true;
+    let suggestion = sensitivity.advice;
+
+    if (shop.has_delivery === false) {
+        return {
+            level: 'NOT_RECOMMENDED',
+            can_deliver: false,
+            sensitivity_group: sensitivity.group,
+            sensitivity_label: sensitivity.label,
+            distance_km: distanceKm,
+            estimated_total_minutes: totalEstMin,
+            nearby_riders: nearbyOnlineRiders,
+            headline: 'ร้านนี้ยังไม่เปิดบริการจัดส่ง',
+            reasons: ['ร้านรองรับเฉพาะการมารับเองหรือทานที่ร้านค่ะ'],
+            suggestion: 'กรุณาเปลี่ยนรูปแบบเป็น "มารับเอง" หรือ "กินที่ร้าน" แทนนะคะ'
+        };
+    }
+
+    const nonDeliverable = verifiedItems.filter((i) => i.allow_delivery === false);
+    if (nonDeliverable.length > 0) {
+        level = 'NOT_RECOMMENDED';
+        canDeliver = false;
+        reasons.push(`สินค้า "${nonDeliverable.map((x) => x.item_name).join(', ')}" ไม่รองรับบริการจัดส่ง`);
+    }
+
+    if (distanceKm !== null) {
+        if (distanceKm > sensitivity.max_km) {
+            level = 'NOT_RECOMMENDED';
+            reasons.push(`ระยะทาง ${distanceKm} กม. ไกลเกินระยะที่เหมาะสมสำหรับ${sensitivity.label} (แนะนำไม่เกิน ${sensitivity.max_km} กม.)`);
+            if (sensitivity.group === 'COLD_MELTING') {
+                reasons.push(`ใช้เวลารวมประมาณ ${totalEstMin} นาที น้ำแข็งจะละลายเกือบหมดและเสียรสชาติ`);
+                suggestion = 'ไม่แนะนำให้สั่งจัดส่งระยะนี้ค่ะ แนะนำเลือกร้านกาแฟที่ใกล้กว่า หรือเปลี่ยนเป็นแวะมารับเองนะคะ';
+            } else {
+                reasons.push(`ค่าจัดส่งสูง (฿${deliveryFee}) และใช้เวลาประมาณ ${totalEstMin} นาที`);
+                suggestion = 'ระยะทางค่อนข้างไกล แนะนำมารับเองหรือเลือกร้านใกล้เคียงแทนค่ะ';
+            }
+        } else if (distanceKm > sensitivity.safe_km || (sensitivity.group === 'COLD_MELTING' && totalEstMin > 25)) {
+            if (level === 'FEASIBLE') level = 'RISKY_WITH_ADVICE';
+            reasons.push(`ระยะทาง ${distanceKm} กม. (ถึงใน ~${totalEstMin} นาที) ส่งได้แต่มีความเสี่ยงสำหรับ${sensitivity.label}`);
+            if (sensitivity.group === 'COLD_MELTING') {
+                reasons.push('น้ำแข็งอาจเริ่มละลายระหว่างทาง ทำให้รสชาติจืดลงได้');
+            }
+        } else {
+            reasons.push(`ระยะทาง ${distanceKm} กม. ใกล้และเหมาะสมมากสำหรับ${sensitivity.label} (ถึงใน ~${totalEstMin} นาที)`);
+        }
+    } else {
+        if (level === 'FEASIBLE') level = 'RISKY_WITH_ADVICE';
+        reasons.push('ยังไม่มีพิกัดจุดส่งที่ชัดเจน กรุณากดปุ่ม "พิกัดปัจจุบัน (GPS)" หรือปักหมุดให้ตรงจุดส่ง');
+    }
+
+    if (nearbyOnlineRiders === 0) {
+        if (level === 'FEASIBLE') level = 'RISKY_WITH_ADVICE';
+        reasons.push('ขณะนี้ยังไม่พบไรเดอร์ออนไลน์ในระยะใกล้ (อาจต้องรอรับงานนานกว่าปกติ)');
+    } else {
+        reasons.push(`มีไรเดอร์ออนไลน์พร้อมรับงานในพื้นที่ ${nearbyOnlineRiders} คน`);
+    }
+
+    const headlineMap = {
+        FEASIBLE: 'จัดส่งได้สะดวก เหมาะสมมาก',
+        RISKY_WITH_ADVICE: 'จัดส่งได้ แต่มีข้อควรระวังเรื่องคุณภาพสินค้า',
+        NOT_RECOMMENDED: 'ไม่แนะนำให้จัดส่งในระยะนี้'
+    };
+
+    return {
+        level,
+        can_deliver: canDeliver,
+        sensitivity_group: sensitivity.group,
+        sensitivity_label: sensitivity.label,
+        distance_km: distanceKm,
+        estimated_total_minutes: totalEstMin,
+        nearby_riders: nearbyOnlineRiders,
+        headline: headlineMap[level],
+        reasons,
+        suggestion
+    };
+}
+
+function buildEscrowDeductionLines({
+    itemCount = 0,
+    subtotalAmount = 0,
+    deliveryFee = 0,
+    buyerServiceFee = 0,
+    tipAmount = 0,
+    fulfillmentType = 'DELIVERY',
+    distanceKm = 0,
+    firstKmFee = 25,
+    perKmFee = 10
+}) {
+    const isDelivery = fulfillmentType === 'DELIVERY';
+    const lines = [
+        {
+            key: 'SUBTOTAL',
+            label: `ค่าสินค้า/อาหาร (${itemCount} ชิ้น)`,
+            amount: subtotalAmount,
+            why: 'พักเงินไว้ในระบบกลาง Banrao Escrow และจะโอนให้ร้านค้าเมื่อคุณได้รับสินค้าครบถ้วนถูกต้อง'
+        }
+    ];
+
+    if (isDelivery) {
+        lines.push({
+            key: 'DELIVERY_FEE',
+            label: `ค่าบริการจัดส่ง (${Number(distanceKm || 0).toFixed(2)} กม.)`,
+            amount: deliveryFee,
+            why: `คำนวณจากค่าเริ่มต้น 1 กม.แรก ฿${firstKmFee} + ระยะทางส่วนเกิน (ประมาณ กม.ละ ฿${Math.round(perKmFee)}) เพื่อเป็นค่าน้ำมันและค่าแรงพี่ไรเดอร์`
+        });
+    }
+
+    if (buyerServiceFee > 0) {
+        lines.push({
+            key: 'BUYER_SERVICE_FEE',
+            label: 'ค่าบริการดูแลระบบ (Escrow)',
+            amount: buyerServiceFee,
+            why: 'ใช้ดูแลระบบพักเงินกลางและคุ้มครองสิทธิ์ผู้ซื้อหากเกิดปัญหาสินค้าไม่ครบหรือยกเลิกออเดอร์'
+        });
+    }
+
+    if (isDelivery) {
+        lines.push({
+            key: 'RIDER_TIP',
+            label: 'ทิปกำลังใจไรเดอร์',
+            amount: tipAmount,
+            why: tipAmount > 0
+                ? 'คุณเลือกให้เพิ่มเป็นกำลังใจคนขับ — ระบบส่งตรงให้พี่ไรเดอร์เต็ม 100% โดยไม่หัก GP หรือค่าธรรมเนียมใดๆ'
+                : 'ไม่บังคับค่ะ (เลือกไม่ให้ทิป หรือให้เพิ่ม 10–50 บาทตามความพอใจได้)'
+        });
+    }
+
+    return lines;
+}
+
+// 1.5 พรีวิวสรุปยอดหักเงิน Banrao Escrow + วิเคราะห์ความเป็นไปได้จัดส่ง + เหตุผลทุกบรรทัด (เรียกก่อนกดสั่งจริง)
+app.post('/api/shops/orders/checkout-preview', async (req, res) => {
+    const {
+        shop_id,
+        buyer_account_id = null,
+        fulfillment_type = 'DELIVERY',
+        delivery_lat,
+        delivery_lng,
+        tip_amount = 0,
+        rider_tip_amount = 0,
+        items = []
+    } = req.body || {};
+
+    if (!shop_id || !Array.isArray(items) || items.length === 0) {
+        return res.status(400).json({ success: false, message: 'ข้อมูลสินค้าไม่ครบถ้วน' });
+    }
+
+    const client = await pgPool.connect();
+    try {
+        const shopRes = await client.query(`
+            SELECT s.shop_id, s.shop_name, s.lat, s.lng, s.status, s.has_delivery, s.has_dine_in,
+                   COALESCE(mst.name_th, 'ร้านค้าชุมชน') AS shop_type_name
+            FROM shops s
+            LEFT JOIN master_shop_types mst ON mst.shop_type_id = s.shop_type_id
+            WHERE s.shop_id = $1 LIMIT 1
+        `, [shop_id]);
+        if (shopRes.rowCount === 0) {
+            return res.status(404).json({ success: false, message: 'ไม่พบร้านค้า' });
+        }
+        const shop = shopRes.rows[0];
+
+        const itemIds = items.map((i) => i.item_id).filter(Boolean);
+        const menuRes = await client.query(
+            `SELECT item_id, item_name, description, price, is_available, allow_delivery
+             FROM shop_menu_items WHERE shop_id = $1 AND item_id = ANY($2::uuid[])`,
+            [shop_id, itemIds]
+        );
+        const menuMap = new Map(menuRes.rows.map((m) => [m.item_id, m]));
+
+        let subtotalAmount = 0;
+        let totalItemCount = 0;
+        const verifiedItems = [];
+        for (const reqItem of items) {
+            const dbItem = menuMap.get(reqItem.item_id);
+            if (!dbItem) continue;
+            const qty = Math.max(1, parseInt(reqItem.quantity, 10) || 1);
+            const lineTotal = Number((Number(dbItem.price) * qty).toFixed(2));
+            subtotalAmount += lineTotal;
+            totalItemCount += qty;
+            verifiedItems.push({ ...dbItem, quantity: qty, total_price: lineTotal });
+        }
+        subtotalAmount = Number(subtotalAmount.toFixed(2));
+
+        const feeRes = await client.query(`SELECT * FROM sys_shop_fee_settings ORDER BY setting_id ASC LIMIT 1`);
+        const fee = feeRes.rows[0] || {
+            buyer_service_fee: 0, delivery_base_fee: 25, delivery_per_km_fee: 10,
+            sla_prep_minutes: 15, sla_pack_minutes: 5
+        };
+
+        const shipperCfgRes = await client.query(
+            `SELECT * FROM sys_shipper_settings WHERE setting_key = 'GLOBAL_SHIPPER_CONFIG' LIMIT 1`
+        );
+        const shipCfg = shipperCfgRes.rows[0] || {};
+
+        let distanceKm = null;
+        let deliveryFee = 0;
+        let estimatedTravelMinutes = 0;
+        const firstKmFee = Number(shipCfg.first_km_base_fee ?? shipCfg.base_fee_first_km ?? fee.delivery_base_fee ?? 25);
+        const perMeterFee = Number(shipCfg.price_per_meter ?? shipCfg.per_meter_fee ?? 0);
+        const perKmFee = perMeterFee > 0 ? perMeterFee * 1000 : Number(fee.delivery_per_km_fee ?? 10);
+
+        if (fulfillment_type === 'DELIVERY') {
+            distanceKm = calcShopDistanceKm(shop.lat, shop.lng, delivery_lat, delivery_lng);
+            const calcDist = distanceKm ?? 0;
+            const extraMeters = Math.max(0, Math.round(calcDist * 1000) - 1000);
+            const extraKm = Math.max(0, Math.ceil(calcDist) - 1);
+            const rawDeliveryFee = perMeterFee > 0 ? firstKmFee + extraMeters * perMeterFee : firstKmFee + extraKm * perKmFee;
+            deliveryFee = Number(Math.max(firstKmFee, rawDeliveryFee).toFixed(2));
+            estimatedTravelMinutes = Math.max(5, Math.ceil((calcDist / 30) * 60) + 5);
+        }
+
+        const buyerServiceFee = Number(fee.buyer_service_fee || 0);
+        const rawTip = Number(tip_amount || rider_tip_amount || 0);
+        const tipAmount = fulfillment_type === 'DELIVERY' ? Number(Math.min(5000, Math.max(0, rawTip)).toFixed(2)) : 0;
+        const totalAmount = Number((subtotalAmount + deliveryFee + buyerServiceFee + tipAmount).toFixed(2));
+
+        const queueRes = await client.query(
+            `SELECT COALESCE(MAX(queue_number), 0)::int + 1 AS next_queue
+             FROM shop_orders
+             WHERE shop_id = $1
+               AND (created_at AT TIME ZONE 'Asia/Bangkok')::date = (NOW() AT TIME ZONE 'Asia/Bangkok')::date`,
+            [shop_id]
+        );
+        const nextQueueNumber = queueRes.rows[0]?.next_queue || 1;
+
+        const feasibility = await analyzeShopOrderFeasibility(client, {
+            shop,
+            verifiedItems,
+            fulfillmentType: fulfillment_type,
+            distanceKm,
+            estimatedTravelMinutes,
+            deliveryFee,
+            shipCfg,
+            prepMinutes: Number(fee.sla_prep_minutes || 15),
+            packMinutes: Number(fee.sla_pack_minutes || 5)
+        });
+
+        const deductionLines = buildEscrowDeductionLines({
+            itemCount: totalItemCount,
+            subtotalAmount,
+            deliveryFee,
+            buyerServiceFee,
+            tipAmount,
+            fulfillmentType: fulfillment_type,
+            distanceKm: distanceKm ?? 0,
+            firstKmFee,
+            perKmFee
+        });
+
+        let walletBalance = null;
+        if (buyer_account_id) {
+            const wRes = await client.query(
+                `SELECT balance FROM wallets
+                 WHERE account_id = $1 AND (status IS NULL OR status = 'ACTIVE')
+                 ORDER BY CASE WHEN owner_type IN ('PERSONAL', 'USER', 'CITIZEN') THEN 0 ELSE 1 END, created_at ASC
+                 LIMIT 1`,
+                [buyer_account_id]
+            );
+            if (wRes.rowCount > 0) walletBalance = Number(wRes.rows[0].balance || 0);
+        }
+
+        return res.json({
+            success: true,
+            data: {
+                fulfillment_type,
+                distance_km: distanceKm,
+                estimated_travel_minutes: estimatedTravelMinutes,
+                next_queue_number: nextQueueNumber,
+                subtotal_amount: subtotalAmount,
+                delivery_fee: deliveryFee,
+                buyer_service_fee: buyerServiceFee,
+                rider_tip_amount: tipAmount,
+                total_amount: totalAmount,
+                wallet_balance: walletBalance,
+                is_balance_enough: walletBalance === null ? null : walletBalance >= totalAmount,
+                feasibility,
+                deduction_lines: deductionLines
+            }
+        });
+    } catch (err) {
+        console.error('[SHOP] POST /api/shops/orders/checkout-preview error:', err);
+        return res.status(500).json({ success: false, message: err.message });
+    } finally {
+        client.release();
+    }
+});
+
+// 2. สร้างคำสั่งซื้อ + หักเงินจาก Wallet พักไว้ที่ locked_balance (Escrow) + รวมทิปไรเดอร์ 100% + รันคิว + สร้าง QR Token
 app.post('/api/shops/orders/checkout', async (req, res) => {
     const {
         shop_id,
@@ -16130,6 +16512,8 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
         delivery_lat,
         delivery_lng,
         buyer_note,
+        tip_amount = 0,
+        rider_tip_amount = 0,
         items = []
     } = req.body;
 
@@ -16143,7 +16527,11 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
 
         // 1) ดึงข้อมูลร้านค้า
         const shopRes = await client.query(
-            `SELECT shop_id, shop_name, lat, lng, status FROM shops WHERE shop_id = $1 LIMIT 1`,
+            `SELECT s.shop_id, s.shop_name, s.lat, s.lng, s.status, s.has_delivery, s.has_dine_in,
+                    COALESCE(mst.name_th, 'ร้านค้าชุมชน') AS shop_type_name
+             FROM shops s
+             LEFT JOIN master_shop_types mst ON mst.shop_type_id = s.shop_type_id
+             WHERE s.shop_id = $1 LIMIT 1`,
             [shop_id]
         );
         if (shopRes.rowCount === 0 || shopRes.rows[0].status !== 'APPROVED') {
@@ -16166,7 +16554,7 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
         // 3) ดึงราคาสินค้าจริง + ค่าการตลาดจากฐานข้อมูล
         const itemIds = items.map((i) => i.item_id);
         const menuRes = await client.query(
-            `SELECT item_id, item_name, price, is_available,
+            `SELECT item_id, item_name, description, price, is_available, allow_delivery,
                     COALESCE(marketing_fee, 0) AS marketing_fee,
                     COALESCE(marketing_fee_type, 'BAHT') AS marketing_fee_type
              FROM shop_menu_items
@@ -16177,6 +16565,7 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
 
         let subtotalAmount = 0;
         let affiliateFeeAmount = 0;
+        let totalItemCount = 0;
         const verifiedItems = [];
 
         for (const reqItem of items) {
@@ -16188,8 +16577,8 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
             const unitPrice = Number(dbItem.price);
             const lineTotal = Number((unitPrice * qty).toFixed(2));
             subtotalAmount += lineTotal;
+            totalItemCount += qty;
 
-            // คำนวณส่วนค่าการตลาดที่เจ้าของสินค้าบวกไว้ (แยกคนละส่วนกับ GP)
             const rawFee = Number(dbItem.marketing_fee || 0);
             let lineMarketingFee = 0;
             if (rawFee > 0) {
@@ -16199,12 +16588,13 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
                         : Number((rawFee * qty).toFixed(2));
                 if (lineMarketingFee > lineTotal) lineMarketingFee = lineTotal;
             }
-            // หักส่วนค่าการตลาดออกจากฐานคำนวณ GP เสมอ (หากมีนักรีวิวจะจ่ายให้นักรีวิว หากขายตรงส่วนนี้ไม่ถูกคิด GP)
             affiliateFeeAmount += lineMarketingFee;
 
             verifiedItems.push({
                 item_id: dbItem.item_id,
                 item_name: dbItem.item_name,
+                description: dbItem.description || '',
+                allow_delivery: dbItem.allow_delivery !== false,
                 unit_price: unitPrice,
                 quantity: qty,
                 total_price: lineTotal
@@ -16212,11 +16602,9 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
         }
         subtotalAmount = Number(subtotalAmount.toFixed(2));
         affiliateFeeAmount = Number(affiliateFeeAmount.toFixed(2));
-
-        // ฐานคำนวณ GP = ยอดขายรวม - ค่าการตลาด (แยกส่วนกันชัดเจน)
         const gpBaseAmount = Number(Math.max(0, subtotalAmount - affiliateFeeAmount).toFixed(2));
 
-       // 4) ดึงค่าบริการกลางและค่าจัดส่งจาก sys_shipper_settings (ให้ตรงกับหน้า Admin Shipper)
+        // 4) ดึงค่าบริการกลางและค่าจัดส่งจาก sys_shipper_settings
         const feeRes = await client.query(
             `SELECT * FROM sys_shop_fee_settings ORDER BY setting_id ASC LIMIT 1`
         );
@@ -16237,46 +16625,35 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
         );
         const shipCfg = shipperCfgRes.rows[0] || {};
 
-        let distanceKm = 0;
+        let distanceKm = null;
         let deliveryFee = 0;
         let estimatedTravelMinutes = 0;
+        const firstKmFee = Number(
+            shipCfg.first_km_base_fee ?? shipCfg.base_fee_first_km ?? fee.delivery_base_fee ?? 25
+        );
+        const perMeterFee = Number(shipCfg.price_per_meter ?? shipCfg.per_meter_fee ?? 0);
+        const perKmFee = perMeterFee > 0 ? perMeterFee * 1000 : Number(fee.delivery_per_km_fee ?? 10);
 
         if (fulfillment_type === 'DELIVERY') {
-            if (shop.lat && shop.lng && delivery_lat && delivery_lng) {
-                const R = 6371;
-                const toRad = (d) => (d * Math.PI) / 180;
-                const dLat = toRad(Number(delivery_lat) - Number(shop.lat));
-                const dLng = toRad(Number(delivery_lng) - Number(shop.lng));
-                const a =
-                    Math.sin(dLat / 2) ** 2 +
-                    Math.cos(toRad(Number(shop.lat))) *
-                        Math.cos(toRad(Number(delivery_lat))) *
-                        Math.sin(dLng / 2) ** 2;
-                distanceKm = 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-            }
-
-            const firstKmFee = Number(
-                shipCfg.base_fee_first_km ?? fee.delivery_base_fee ?? 25
-            );
-            const perMeterFee = Number(shipCfg.per_meter_fee ?? 0);
-            const perKmFee =
-                perMeterFee > 0
-                    ? perMeterFee * 1000
-                    : Number(fee.delivery_per_km_fee ?? 10);
-
-            const extraMeters = Math.max(0, Math.round(distanceKm * 1000) - 1000);
-            const extraKm = Math.max(0, Math.ceil(distanceKm) - 1);
+            distanceKm = calcShopDistanceKm(shop.lat, shop.lng, delivery_lat, delivery_lng);
+            const calcDist = distanceKm ?? 0;
+            const extraMeters = Math.max(0, Math.round(calcDist * 1000) - 1000);
+            const extraKm = Math.max(0, Math.ceil(calcDist) - 1);
             const rawDeliveryFee =
                 perMeterFee > 0
                     ? firstKmFee + extraMeters * perMeterFee
                     : firstKmFee + extraKm * perKmFee;
 
             deliveryFee = Number(Math.max(firstKmFee, rawDeliveryFee).toFixed(2));
-            estimatedTravelMinutes = Math.max(5, Math.ceil((distanceKm / 30) * 60) + 5);
+            estimatedTravelMinutes = Math.max(5, Math.ceil((calcDist / 30) * 60) + 5);
         }
 
         const buyerServiceFee = Number(fee.buyer_service_fee || 0);
-        const totalAmount = Number((subtotalAmount + deliveryFee + buyerServiceFee).toFixed(2));
+        const rawTip = Number(tip_amount || rider_tip_amount || 0);
+        const tipAmount = fulfillment_type === 'DELIVERY' ? Number(Math.min(5000, Math.max(0, rawTip)).toFixed(2)) : 0;
+
+        // ยอดพักเงินรวมสุทธิ = ค่าสินค้า + ค่าส่ง + ค่าบริการระบบ + ทิปไรเดอร์
+        const totalAmount = Number((subtotalAmount + deliveryFee + buyerServiceFee + tipAmount).toFixed(2));
 
         const gpPercent = Number(fee.gp_percent || 0);
         const systemFeePercent = Number(fee.system_fee_percent || 0);
@@ -16287,11 +16664,40 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
             Math.max(0, subtotalAmount - payableAffiliateFee - gpAmount - systemFeeAmount).toFixed(2)
         );
         const riderFeePercent = Number(
-            shipCfg.gp_percent ?? fee.rider_fee_percent ?? 15
+            shipCfg.shipper_gp_percent ?? shipCfg.gp_percent ?? fee.rider_fee_percent ?? 15
         );
-        const riderNetAmount = Number((deliveryFee * (1 - riderFeePercent / 100)).toFixed(2));
+        // ทิปส่งตรงถึงพี่ไรเดอร์เต็ม 100% (ไม่หัก GP ไรเดอร์จากยอดทิป)
+        const riderNetAmount = Number((deliveryFee * (1 - riderFeePercent / 100) + tipAmount).toFixed(2));
 
-        // 5) ล็อกกระเป๋าเงินผู้ซื้อ (FOR UPDATE) + ตรวจสอบยอดเงิน + โยกเข้า locked_balance (Escrow)
+        const slaAcceptMin = Number(fee.sla_accept_minutes || 5);
+        const slaPrepMin = Number(fee.sla_prep_minutes || 15);
+        const slaPackMin = Number(fee.sla_pack_minutes || 5);
+
+        const feasibility = await analyzeShopOrderFeasibility(client, {
+            shop,
+            verifiedItems,
+            fulfillmentType: fulfillment_type,
+            distanceKm,
+            estimatedTravelMinutes,
+            deliveryFee,
+            shipCfg,
+            prepMinutes: slaPrepMin,
+            packMinutes: slaPackMin
+        });
+
+        const deductionLines = buildEscrowDeductionLines({
+            itemCount: totalItemCount,
+            subtotalAmount,
+            deliveryFee,
+            buyerServiceFee,
+            tipAmount,
+            fulfillmentType: fulfillment_type,
+            distanceKm: distanceKm ?? 0,
+            firstKmFee,
+            perKmFee
+        });
+
+        // 5) ล็อกกระเป๋าเงินผู้ซื้อ (FOR UPDATE) + โยกเข้า locked_balance (Escrow)
         const walletRes = await client.query(
             `SELECT wallet_id, balance, COALESCE(locked_balance, 0) AS locked_balance, public_code
              FROM wallets
@@ -16324,7 +16730,7 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
             [balanceAfter, newLockedBalance, wallet.wallet_id]
         );
 
-        // 6) รันเลขคิวประจำวันของร้าน + สร้างเลขที่ออเดอร์
+        // 6) รันเลขคิวประจำวัน + สร้างเลขที่ออเดอร์
         const queueRes = await client.query(
             `SELECT COALESCE(MAX(queue_number), 0)::int + 1 AS next_queue
              FROM shop_orders
@@ -16337,44 +16743,44 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
         const rand4 = Math.floor(1000 + Math.random() * 9000);
         const orderNo = `BR-${nowStamp}-${rand4}`;
         const walletTxRef = `ESC-${nowStamp}-${rand4}`;
-        const slaAcceptMin = Number(fee.sla_accept_minutes || 5);
-        const slaPrepMin = Number(fee.sla_prep_minutes || 15);
-        const slaPackMin = Number(fee.sla_pack_minutes || 5);
 
-        // 7) บันทึกออเดอร์ลง shop_orders (สร้าง QR Token ด้วย gen_random_uuid)
+        // 7) บันทึกออเดอร์ลง shop_orders (พร้อม rider_tip_amount และ delivery_feasibility_json)
         const orderIns = await client.query(
             `INSERT INTO shop_orders (
                 order_no, shop_id, buyer_account_id, fulfillment_type,
                 delivery_address, delivery_lat, delivery_lng, buyer_note,
                 buyer_name, buyer_phone, queue_number,
                 pickup_qr_token, delivery_qr_token,
-                subtotal_amount, delivery_fee, buyer_service_fee, total_amount,
+                subtotal_amount, delivery_fee, buyer_service_fee, rider_tip_amount, total_amount,
                 gp_percent, gp_amount, system_fee_percent, system_fee_amount,
                 merchant_net_amount, rider_net_amount,
                 escrow_status, wallet_tx_ref, status,
                 accept_deadline_at, prep_minutes, pack_minutes, estimated_travel_minutes,
-                promoter_account_id, affiliate_fee_amount, gp_base_amount
+                promoter_account_id, affiliate_fee_amount, gp_base_amount,
+                delivery_feasibility_json
             ) VALUES (
                 $1, $2, $3, $4,
                 $5, $6, $7, $8,
                 $9, $10, $11,
                 replace(gen_random_uuid()::text, '-', ''), replace(gen_random_uuid()::text, '-', ''),
-                $12, $13, $14, $15,
-                $16, $17, $18, $19,
-                $20, $21,
-                'HELD', $22, 'PENDING',
-                NOW() + ($23 || ' minutes')::interval, $24, $25, $26,
-                $27, $28, $29
+                $12, $13, $14, $15, $16,
+                $17, $18, $19, $20,
+                $21, $22,
+                'HELD', $23, 'PENDING',
+                NOW() + ($24 || ' minutes')::interval, $25, $26, $27,
+                $28, $29, $30,
+                $31
             ) RETURNING *`,
             [
                 orderNo, shop_id, buyer_account_id, fulfillment_type,
                 delivery_address || null, delivery_lat || null, delivery_lng || null, buyer_note || '',
                 buyerName, buyerPhone, queueNumber,
-                subtotalAmount, deliveryFee, buyerServiceFee, totalAmount,
+                subtotalAmount, deliveryFee, buyerServiceFee, tipAmount, totalAmount,
                 gpPercent, gpAmount, systemFeePercent, systemFeeAmount,
                 merchantNetAmount, riderNetAmount,
                 walletTxRef, String(slaAcceptMin), slaPrepMin, slaPackMin, estimatedTravelMinutes,
-                promoter_account_id || null, payableAffiliateFee, gpBaseAmount
+                promoter_account_id || null, payableAffiliateFee, gpBaseAmount,
+                JSON.stringify(feasibility)
             ]
         );
         const order = orderIns.rows[0];
@@ -16388,7 +16794,8 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
             );
         }
 
-        // 9) บันทึกประวัติธุรกรรมกระเป๋าเงิน (Append-only)
+        // 9) บันทึกประวัติธุรกรรมกระเป๋าเงิน (ระบุทิปและยอดพักเงินชัดเจน)
+        const tipNoteText = tipAmount > 0 ? ` (รวมทิปไรเดอร์ ฿${tipAmount})` : '';
         await client.query(
             `INSERT INTO wallet_transactions (
                 wallet_id, account_id, tx_ref, tx_type, direction,
@@ -16410,12 +16817,11 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
                 balanceAfter,
                 String(order.order_id),
                 shop.shop_name,
-                `พักเงินกลางสั่งซื้อสินค้า #${orderNo} (${shop.shop_name})`,
-                `ชำระค่าสินค้า #${orderNo} (พักเงินกลาง)${buyer_note ? ` • ${buyer_note}` : ''}`,
+                `พักเงินกลางสั่งซื้อสินค้า #${orderNo} (${shop.shop_name})${tipNoteText}`,
+                `ชำระค่าสินค้า ฿${subtotalAmount}${deliveryFee > 0 ? ` + ค่าส่ง ฿${deliveryFee}` : ''}${tipAmount > 0 ? ` + ทิปไรเดอร์ ฿${tipAmount}` : ''}${buyer_note ? ` • ${buyer_note}` : ''}`,
                 buyer_account_id
             ]
         );
-
 
         // 9.5) บันทึกเงินพักกลางเข้ากระเป๋าเงินระบบ (SYS_ESCROW_POOL)
         await recordSystemWalletTx(client, {
@@ -16429,18 +16835,23 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
             orderNo,
             counterpartyAccountId: buyer_account_id,
             counterpartyName: order.buyer_name,
-            description: `รับเงินพักกลางออเดอร์ #${orderNo} ร้าน ${shop.shop_name}`,
-            metadata: { shop_id: shop.shop_id, shop_name: shop.shop_name },
+            description: `รับเงินพักกลางออเดอร์ #${orderNo} ร้าน ${shop.shop_name}${tipNoteText}`,
+            metadata: {
+                shop_id: shop.shop_id,
+                shop_name: shop.shop_name,
+                subtotal_amount: subtotalAmount,
+                delivery_fee: deliveryFee,
+                buyer_service_fee: buyerServiceFee,
+                rider_tip_amount: tipAmount
+            },
             createdBy: buyer_account_id
         });
 
-        
         // 10) บันทึกประวัติสถานะเริ่มต้น
         await client.query(
             `INSERT INTO shop_order_status_logs (order_id, from_status, to_status, actor_account_id, actor_role, note)
              VALUES ($1, NULL, 'PENDING', $2, 'BUYER', $3)`,
-            [order.order_id, buyer_account_id, `ลูกค้าสั่งซื้อสินค้า คิวที่ #${queueNumber} พักเงิน ฿${totalAmount}`]
-            
+            [order.order_id, buyer_account_id, `ลูกค้าสั่งซื้อสินค้า คิวที่ #${queueNumber} พักเงิน ฿${totalAmount}${tipNoteText}`]
         );
 
         await client.query('COMMIT');
@@ -16448,6 +16859,8 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
         return res.json({
             success: true,
             order,
+            feasibility,
+            deduction_lines: deductionLines,
             wallet_balance: balanceAfter,
             locked_balance: newLockedBalance
         });
@@ -16459,6 +16872,7 @@ app.post('/api/shops/orders/checkout', async (req, res) => {
         client.release();
     }
 });
+
 // 3. ยกเลิกออเดอร์ฝั่งผู้ซื้อ (ได้เฉพาะตอนสถานะ PENDING) พร้อมคืนเงินอัตโนมัติ
 app.post('/api/shops/orders/:order_id/cancel', async (req, res) => {
     const { order_id } = req.params;
