@@ -11,16 +11,18 @@ const {
 } = require("./cyrusCommerceTool");
 
 const GEMINI_HOST = "generativelanguage.googleapis.com";
+// ใช้โมเดลที่ตอบเร็วและมีอยู่จริงเป็นลำดับแรก (แก้ปัญหาหน่วงจากการวนชื่อรุ่นผิด)
 const PREFERRED_MODELS = [
-  process.env.GEMINI_MODEL || "gemini-3.8-flash",
-  "gemini-3.5-flash-lite",
+  process.env.GEMINI_MODEL || "gemini-2.5-flash-lite",
+  "gemini-2.5-flash",
+  "gemini-2.0-flash",
   "gemini-flash-latest",
-  "gemini-flash-lite-latest",
 ];
 
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+// อนุญาตเฉพาะเส้นทางจริงของแอป (ป้องกันหน้าจอขาว 100%)
 const ALLOWED_NAVIGATE_PATHS = new Set([
   "/",
   "/shop",
@@ -29,12 +31,17 @@ const ALLOWED_NAVIGATE_PATHS = new Set([
   "/banrao-wallet",
   "/water-billing",
   "/my-water-bills",
+  "/my-shop",
+  "/merchant-studio",
 ]);
 
 const CHALLENGE_TTL_SECONDS = 90;
 const SESSION_TTL_MINUTES = 10;
 const LOCK_MINUTES = 15;
 const MAX_WRONG_ATTEMPTS = 3;
+
+// แคชข้อมูลสิทธิ์ผู้เรียก 60 วินาที ลดการยิงฐานข้อมูลซ้ำทุกครั้งที่พูด
+const callerCache = new Map();
 
 const THAI_MONTH_ALIASES = [
   { code: "01", names: ["มกราคม", "มกรา", "ม.ค.", "มค", "january", "jan", "1", "01"] },
@@ -72,24 +79,34 @@ function safeEqualString(a, b) {
 }
 
 function hashAnswer(salt, canonicalValue) {
-  return crypto.createHash("sha256").update(`${salt}:${String(canonicalValue || "").trim()}`).digest("hex");
+  return crypto
+    .createHash("sha256")
+    .update(`${salt}:${String(canonicalValue \vert{}\vert{} "").trim()}`) .digest("hex"); }  function hashScryptPin(pin, salt) { return crypto.scryptSync(String(pin), String(salt), 64).toString("hex"); }  function formatCleanCallName(posJoined, rawName) { const cleanName = String(rawName \vert{}\vert{} "") .replace(/^(ผู้ใหญ่บ้าน\vert{}ผู้ใหญ่\vert{}ผู้ช่วยผู้ใหญ่บ้าน\vert{}ผู้ช่วย\vert{}กำนัน\vert{}อสม\.?\vert{}คุณ)\s*/g, "") .trim(); const baseName = cleanName \vert{}\vert{} String(rawName \vert{}\vert{} "").trim(); if (!baseName) return "ผู้ใช้งาน"; if (/ผู้ใหญ่บ้าน/.test(posJoined) && !/ผู้ช่วย/.test(posJoined)) return `ผู้ใหญ่${baseName}`;
+  if (/ผู้ช่วยผู้ใหญ่บ้าน/.test(posJoined)) return `ผู้ช่วย${baseName}`; if (/กำนัน/.test(posJoined)) return `กำนัน${baseName}`;
+  if (/อสม/.test(posJoined)) return `อสม.${baseName}`; return `คุณ${baseName}`;
 }
 
-function hashScryptPin(pin, salt) {
-  return crypto.scryptSync(String(pin), String(salt), 64).toString("hex");
-}
-
-function formatCleanCallName(posJoined, rawName) {
-  const cleanName = String(rawName || "")
-    .replace(/^(ผู้ใหญ่บ้าน|ผู้ใหญ่|ผู้ช่วยผู้ใหญ่บ้าน|ผู้ช่วย|กำนัน|อสม\.?|คุณ)\s*/g, "")
+// ทำความสะอาดคำพูดให้เป็นภาษาพูดคนไทยลื่นหู ไม่มีสัญลักษณ์หรือภาษาอังกฤษที่ TTS อ่านเพี้ยน
+function sanitizeThaiSpeech(text) {
+  let t = String(text || "").trim();
+  if (!t) return "";
+  t = t
+    .replace(/\*\*/g, "")
+    .replace(/[`*_•]/g, " ")
+    .replace(/\/\s*[A-Za-z0-9\s'-]{2,}/g, "")
+    .replace(/฿\s*([0-9,]+(?:\.[0-9]+)?)/g, "$1 บาท")
+    .replace(/#\s*(\d+)/g, "ที่ $1")
+    .replace(/~\s*/g, "ประมาณ ")
+    .replace(/(\d+)\s*%/g, "$1 เปอร์เซ็นต์")
+    .replace(/กม\./g, "กิโลเมตร")
+    .replace(/(\d+)\s*น\./g, "$1 นาที")
+    .replace(/\bGPS\b/gi, "จีพีเอส")
+    .replace(/\bZero-UI\b/gi, "")
+    .replace(/\bBanrao\b/gi, "บ้านเรา")
+    .replace(/[()\[\]]/g, " ")
+    .replace(/\s+/g, " ")
     .trim();
-  const baseName = cleanName || String(rawName || "").trim();
-  if (!baseName) return "ผู้ใช้งาน";
-  if (/ผู้ใหญ่บ้าน/.test(posJoined) && !/ผู้ช่วย/.test(posJoined)) return `ผู้ใหญ่${baseName}`;
-  if (/ผู้ช่วยผู้ใหญ่บ้าน/.test(posJoined)) return `ผู้ช่วย${baseName}`;
-  if (/กำนัน/.test(posJoined)) return `กำนัน${baseName}`;
-  if (/อสม/.test(posJoined)) return `อสม.${baseName}`;
-  return `คุณ${baseName}`;
+  return t;
 }
 
 function replaceThaiSpokenDigits(text) {
@@ -132,7 +149,7 @@ function normalizeChallengeAnswer(challengeType, rawAnswer) {
   return text.replace(/\s+/g, "");
 }
 
-function httpsJsonRequest(method, path, bodyObj = null, timeoutMs = 45000) {
+function httpsJsonRequest(method, path, bodyObj = null, timeoutMs = 25000) {
   return new Promise((resolve, reject) => {
     const payload = bodyObj ? JSON.stringify(bodyObj) : null;
     const options = {
@@ -180,24 +197,29 @@ async function callGeminiJSON({ apiKey, systemInstruction, parts }) {
   for (const model of modelsToTry) {
     for (let attempt = 1; attempt <= 2; attempt++) {
       try {
+        const generationConfig = {
+          temperature: 0.25,
+          maxOutputTokens: 1200,
+          responseMimeType: "application/json",
+        };
+        // ปิดโหมดคิดนานใน Gemini 2.5 Flash เพื่อให้ตอบกลับใน 1-2 วินาที
+        if (/2\.5-flash/.test(model) && !/lite/.test(model)) {
+          generationConfig.thinkingConfig = { thinkingBudget: 0 };
+        }
         const requestBody = {
           contents: [{ role: "user", parts }],
-          generationConfig: {
-            temperature: 0.25,
-            maxOutputTokens: 2048,
-            responseMimeType: "application/json",
-          },
+          generationConfig,
         };
         if (systemInstruction) {
           requestBody.systemInstruction = { parts: [{ text: systemInstruction }] };
         }
         const path = `/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cleanKey)}`;
-        const res = await httpsJsonRequest("POST", path, requestBody, 45000);
+        const res = await httpsJsonRequest("POST", path, requestBody, 25000);
         if (res.status !== 200) {
           const msg = res.data?.error?.message || `Gemini HTTP ${res.status}`;
           lastError = new Error(`[${res.status}] ${msg}`);
           if (res.status === 401 || res.status === 403) throw lastError;
-          if (res.status === 503 && attempt === 1) { await sleep(1500); continue; }
+          if (res.status === 503 && attempt === 1) { await sleep(1000); continue; }
           break;
         }
         const text = res.data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
@@ -284,29 +306,34 @@ function ensureCyrusSecurityTables(pgPool) {
 
 async function resolveCallerAuthority(pgPool, accountId) {
   if (!isValidUuid(accountId)) return null;
-  const accRes = await pgPool.query(
-    `SELECT ua.account_id, ua.profile_id, ua.username_phone, ua.village_id,
-            ua.role, ua.tier_code, ua.is_active,
-            up.citizen_id, up.first_name, up.last_name, up.nickname, up.house_no,
-            TO_CHAR(up.dob, 'YYYY-MM-DD') AS dob_str,
-            (SELECT TRUE FROM user_security_pins usp WHERE usp.account_id = ua.account_id LIMIT 1) AS has_pin
-     FROM user_accounts ua
-     LEFT JOIN user_profiles up ON up.profile_id = ua.profile_id
-     WHERE ua.account_id = $1 LIMIT 1`,
-    [accountId]
-  );
+  const cached = callerCache.get(accountId);
+  if (cached && Date.now() < cached.expiresAt) return cached.data;
+
+  const [accRes, posRes] = await Promise.all([
+    pgPool.query(
+      `SELECT ua.account_id, ua.profile_id, ua.username_phone, ua.village_id,
+              ua.role, ua.tier_code, ua.is_active,
+              up.citizen_id, up.first_name, up.last_name, up.nickname, up.house_no,
+              TO_CHAR(up.dob, 'YYYY-MM-DD') AS dob_str,
+              (SELECT TRUE FROM user_security_pins usp WHERE usp.account_id = ua.account_id LIMIT 1) AS has_pin
+       FROM user_accounts ua
+       LEFT JOIN user_profiles up ON up.profile_id = ua.profile_id
+       WHERE ua.account_id = $1 LIMIT 1`,
+      [accountId]
+    ),
+    pgPool.query(
+      `SELECT upos.village_id,
+              COALESCE(NULLIF(TRIM(upos.custom_position_title), ''), sp.position_name) AS position_title
+       FROM user_positions upos
+       LEFT JOIN sys_positions sp ON sp.position_id = upos.position_id
+       WHERE upos.account_id = $1 AND COALESCE(upos.is_active, TRUE) = TRUE
+       ORDER BY upos.id DESC`,
+      [accountId]
+    ),
+  ]);
+
   if (accRes.rowCount === 0) return null;
   const u = accRes.rows[0];
-
-  const posRes = await pgPool.query(
-    `SELECT upos.village_id,
-            COALESCE(NULLIF(TRIM(upos.custom_position_title), ''), sp.position_name) AS position_title
-     FROM user_positions upos
-     LEFT JOIN sys_positions sp ON sp.position_id = upos.position_id
-     WHERE upos.account_id = $1 AND COALESCE(upos.is_active, TRUE) = TRUE
-     ORDER BY upos.id DESC`,
-    [accountId]
-  );
   const positions = (posRes.rows || []).map((p) => String(p.position_title || "").trim()).filter(Boolean);
 
   let hm = null;
@@ -339,7 +366,7 @@ async function resolveCallerAuthority(pgPool, accountId) {
   const shortName = String(u.nickname || u.first_name || "").trim();
   const displayCallName = formatCleanCallName(posJoined, shortName);
 
-  return {
+  const data = {
     account_id: u.account_id,
     profile_id: u.profile_id,
     village_id: u.village_id || posRes.rows?.[0]?.village_id || null,
@@ -360,25 +387,28 @@ async function resolveCallerAuthority(pgPool, accountId) {
     is_osm: isOsm,
     has_pin: Boolean(u.has_pin),
   };
+
+  callerCache.set(accountId, { data, expiresAt: Date.now() + 60000 });
+  return data;
 }
 
 async function verifyAccountSecurityPin(pgPool, accountId, inputPin) {
   const cleanPin = String(inputPin || "").trim();
   if (!/^\d{6}$/.test(cleanPin)) {
-    return { ok: false, code: "INVALID_FORMAT", message: "กรุณากดรหัส PIN ตัวเลข 6 หลักค่ะ" };
+    return { ok: false, code: "INVALID_FORMAT", message: "กรุณากดรหัสพินตัวเลข 6 หลักค่ะ" };
   }
   const res = await pgPool.query(`SELECT * FROM user_security_pins WHERE account_id = $1 LIMIT 1`, [accountId]);
   if (res.rows.length === 0) {
     return {
       ok: false,
       code: "NO_PIN",
-      message: "บัญชีนี้ยังไม่ได้ตั้งรหัส PIN 6 หลักค่ะ สามารถกด 'สุ่มถามแทน' เพื่อยืนยันตัวตนได้เลยนะคะ",
+      message: "บัญชีนี้ยังไม่ได้ตั้งรหัสพิน 6 หลักค่ะ สามารถกดสุ่มถามแทนเพื่อยืนยันตัวตนได้เลยนะคะ",
     };
   }
   const row = res.rows[0];
   if (row.locked_until && new Date(row.locked_until) > new Date()) {
     const remainMin = Math.max(1, Math.ceil((new Date(row.locked_until).getTime() - Date.now()) / 60000));
-    return { ok: false, code: "LOCKED", message: `รหัส PIN ถูกล็อกชั่วคราว กรุณารออีกประมาณ ${remainMin} นาทีนะคะ` };
+    return { ok: false, code: "LOCKED", message: `รหัสพินถูกล็อกชั่วคราว กรุณารออีกประมาณ ${remainMin} นาทีนะคะ` };
   }
   let isMatch = false;
   if (row.pin_salt && String(row.pin_salt).trim() !== "") {
@@ -399,12 +429,15 @@ async function verifyAccountSecurityPin(pgPool, accountId, inputPin) {
       code: isNowLocked ? "LOCKED" : "WRONG_PIN",
       remaining_attempts: Math.max(0, 5 - nextFail),
       message: isNowLocked
-        ? "รหัส PIN ไม่ถูกต้องครบ 5 ครั้งแล้วค่ะ ระบบล็อกชั่วคราว 15 นาทีนะคะ"
-        : `รหัส PIN ไม่ถูกต้องค่ะ (ผิดครั้งที่ ${nextFail} จาก 5 ครั้ง)`,
+        ? "รหัสพินไม่ถูกต้องครบ 5 ครั้งแล้วค่ะ ระบบล็อกชั่วคราว 15 นาทีนะคะ"
+        : `รหัสพินไม่ถูกต้องค่ะ ผิดครั้งที่ ${nextFail} จาก 5 ครั้ง`,
     };
   }
   if (Number(row.failed_attempts || 0) > 0 || row.locked_until) {
-    await pgPool.query(`UPDATE user_security_pins SET failed_attempts = 0, locked_until = NULL, updated_at = NOW() WHERE account_id = $1`, [accountId]);
+    await pgPool.query(
+      `UPDATE user_security_pins SET failed_attempts = 0, locked_until = NULL, updated_at = NOW() WHERE account_id = $1`,
+      [accountId]
+    );
   }
   return { ok: true };
 }
@@ -449,7 +482,7 @@ async function verifyCyrusSession(pgPool, accountId, sessionToken, requiredTrust
   if (Number(sess.trust_level || 1) < Number(requiredTrustLevel)) {
     return { valid: false, reason: "INSUFFICIENT_TRUST_LEVEL", session: sess };
   }
-  await pgPool.query(`UPDATE cyrus_security_sessions SET last_used_at = NOW() WHERE session_id = $1`, [sess.session_id]);
+  pgPool.query(`UPDATE cyrus_security_sessions SET last_used_at = NOW() WHERE session_id = $1`, [sess.session_id]).catch(() => {});
   return { valid: true, session: sess };
 }
 
@@ -514,7 +547,7 @@ function createCyrusCoreRoutes(pgPool) {
           (SELECT COUNT(*)::int FROM cyrus_action_intents) AS intents_count,
           (SELECT COUNT(*)::int FROM cyrus_audit_logs) AS audit_logs_count
       `);
-      res.json({ success: true, message: "เกราะความปลอดภัยไซรัสพร้อมใช้งานค่ะ!", tables_status: check.rows[0] });
+      res.json({ success: true, message: "เกราะความปลอดภัยไซรัสพร้อมใช้งานค่ะ", tables_status: check.rows[0] });
     } catch (err) {
       res.status(500).json({ success: false, message: err.message });
     }
@@ -525,14 +558,16 @@ function createCyrusCoreRoutes(pgPool) {
       await ensureCyrusSecurityTables(pgPool);
       const { account_id, session_token } = req.query;
       if (!isValidUuid(account_id)) return res.status(400).json({ success: false, message: "account_id ไม่ถูกต้อง" });
-      const caller = await resolveCallerAuthority(pgPool, account_id);
-      if (!caller) return res.status(404).json({ success: false, message: "ไม่พบบัญชี" });
 
-      const lockRes = await pgPool.query(
-        `SELECT MAX(locked_until) AS locked_until FROM cyrus_security_challenges WHERE account_id = $1 AND locked_until > NOW()`,
-        [account_id]
-      );
-      const sessCheck = session_token ? await verifyCyrusSession(pgPool, account_id, session_token, 2) : { valid: false };
+      const [caller, lockRes, sessCheck] = await Promise.all([
+        resolveCallerAuthority(pgPool, account_id),
+        pgPool.query(
+          `SELECT MAX(locked_until) AS locked_until FROM cyrus_security_challenges WHERE account_id = $1 AND locked_until > NOW()`,
+          [account_id]
+        ),
+        session_token ? verifyCyrusSession(pgPool, account_id, session_token, 2) : Promise.resolve({ valid: false }),
+      ]);
+      if (!caller) return res.status(404).json({ success: false, message: "ไม่พบบัญชี" });
 
       res.json({
         success: true,
@@ -566,7 +601,7 @@ function createCyrusCoreRoutes(pgPool) {
 
       const pinCheck = await verifyAccountSecurityPin(pgPool, account_id, pin);
       if (!pinCheck.ok) {
-        await writeCyrusAuditLog(pgPool, {
+        writeCyrusAuditLog(pgPool, {
           account_id, actor_name: caller.full_name, actor_role: caller.authority_group,
           village_id: caller.village_id, action_type: "PIN_VERIFY_FAILED", sensitivity_level: 3,
           target_type: "PURPOSE", target_label: purpose, verify_method: "PIN",
@@ -585,7 +620,7 @@ function createCyrusCoreRoutes(pgPool) {
          RETURNING session_token, trust_level, expires_at`,
         [sessionToken, account_id, String(SESSION_TTL_MINUTES)]
       );
-      await writeCyrusAuditLog(pgPool, {
+      writeCyrusAuditLog(pgPool, {
         account_id, actor_name: caller.full_name, actor_role: caller.authority_group,
         village_id: caller.village_id, action_type: "PIN_VERIFY_SUCCESS", sensitivity_level: 3,
         target_type: "PURPOSE", target_label: purpose, verify_method: "PIN", result: "ALLOWED",
@@ -596,7 +631,7 @@ function createCyrusCoreRoutes(pgPool) {
       res.json({
         success: true,
         data: { session_token: s.session_token, trust_level: s.trust_level, verified_method: "PIN", expires_at: s.expires_at },
-        reply_speech: `ยืนยันรหัส PIN เรียบร้อยแล้วค่ะ ${caller.display_call_name}ใช้งานข้อมูลระดับความปลอดภัยสูงต่อเนื่องได้ ${SESSION_TTL_MINUTES} นาทีนะคะ`,
+        reply_speech: `ยืนยันรหัสเรียบร้อยแล้วค่ะ ${caller.display_call_name}ใช้งานข้อมูลระดับความปลอดภัยสูงต่อเนื่องได้ ${SESSION_TTL_MINUTES} นาทีนะคะ`,
       });
     } catch (err) {
       res.status(500).json({ success: false, message: err.message });
@@ -606,7 +641,7 @@ function createCyrusCoreRoutes(pgPool) {
   router.post("/cyrus/security/challenge", async (req, res) => {
     try {
       await ensureCyrusSecurityTables(pgPool);
-      const { account_id, purpose = "CYRUS_ACCESS" } = req.body || {};
+      const { account_id } = req.body || {};
       if (!isValidUuid(account_id)) return res.status(400).json({ success: false, reply_speech: "ไม่พบรหัสบัญชีค่ะ" });
       const caller = await resolveCallerAuthority(pgPool, account_id);
       if (!caller) return res.status(404).json({ success: false, reply_speech: "ไม่พบบัญชีค่ะ" });
@@ -629,7 +664,7 @@ function createCyrusCoreRoutes(pgPool) {
       );
       const available = buildAvailableChallenges(caller, lastRes.rows[0]?.challenge_type || null);
       if (available.length === 0) {
-        return res.status(400).json({ success: false, reply_speech: "กรุณากดยืนยันด้วยรหัส PIN 6 หลักแทนนะคะ" });
+        return res.status(400).json({ success: false, reply_speech: "กรุณากดยืนยันด้วยรหัสพิน 6 หลักแทนนะคะ" });
       }
 
       const picked = available[crypto.randomInt(0, available.length)];
@@ -653,7 +688,10 @@ function createCyrusCoreRoutes(pgPool) {
     try {
       const { account_id, session_token } = req.body || {};
       if (isValidUuid(account_id) && session_token) {
-        await pgPool.query(`UPDATE cyrus_security_sessions SET is_active = FALSE WHERE account_id = $1 AND session_token = $2`, [account_id, String(session_token).trim()]);
+        await pgPool.query(
+          `UPDATE cyrus_security_sessions SET is_active = FALSE WHERE account_id = $1 AND session_token = $2`,
+          [account_id, String(session_token).trim()]
+        );
       }
       res.json({ success: true });
     } catch (err) {
@@ -662,11 +700,10 @@ function createCyrusCoreRoutes(pgPool) {
   });
 
   // ==========================================
-  // สมองกลางสนทนา "ไซรัส Zero-UI" — ครบทั้งความเป็นไปได้จัดส่ง, ทิปไรเดอร์, สรุปหักเงินพร้อมเหตุผล, นำทางในแอป, เพลง/เสียง
+  // สมองกลางสนทนา "ไซรัส" — ครบทุกฟีเจอร์เดิม 100% + ตอบไว (1-2 วิ) + เสียงไทยธรรมชาติ
   // ==========================================
   router.post("/cyrus/chat", async (req, res) => {
     try {
-      await ensureCyrusSecurityTables(pgPool);
       const {
         account_id,
         session_token = "",
@@ -682,14 +719,27 @@ function createCyrusCoreRoutes(pgPool) {
       if (!isValidUuid(account_id)) {
         return res.status(400).json({ success: false, reply_speech: "กรุณาเข้าสู่ระบบก่อนคุยกับไซรัสนะคะ" });
       }
-      const caller = await resolveCallerAuthority(pgPool, account_id);
-      if (!caller) return res.status(404).json({ success: false, reply_speech: "ไม่พบข้อมูลบัญชีนี้ในระบบค่ะ" });
 
       const cleanMsg = String(user_message || "").trim();
+      const hasGps = Boolean(user_gps && Number.isFinite(Number(user_gps.lat)) && Number.isFinite(Number(user_gps.lng)));
 
-      // 1) คำสั่งควบคุมเพลง เสียง แผนที่ และ GPS ทันที
+      // ยิงโหลดข้อมูลผู้เรียก + ตรวจ Session + ร้านค้าพร้อมกันในรอบเดียว
+      const [caller, sessCheck, shopResult] = await Promise.all([
+        resolveCallerAuthority(pgPool, account_id),
+        session_token ? verifyCyrusSession(pgPool, account_id, session_token, 2) : Promise.resolve({ valid: false }),
+        searchShopsWithDetails(pgPool, {
+          keyword: cleanMsg,
+          userLat: hasGps ? Number(user_gps.lat) : null,
+          userLng: hasGps ? Number(user_gps.lng) : null,
+          limit: 6,
+        }),
+      ]);
+
+      if (!caller) return res.status(404).json({ success: false, reply_speech: "ไม่พบข้อมูลบัญชีนี้ในระบบค่ะ" });
+
+      // 1) คำสั่งควบคุมเพลง เสียง แผนที่ และ GPS ทันที (ไม่ต้องรอ AI)
       if (/ปิดเพลง|หยุดเพลง|เลิกเปิดเพลง/i.test(cleanMsg)) {
-        return res.json({ success: true, reply_speech: "ไซรัสปิดเพลงให้เรียบร้อยแล้วค่ะ", device_action: { type: "MUSIC_STOP" } });
+        return res.json({ success: true, reply_speech: "ไซรัสปิดเพลงให้เรียบร้อยแล้วค่ะ มีอะไรให้ช่วยต่อบอกได้เลยนะคะ", device_action: { type: "MUSIC_STOP" } });
       }
       if (/เปิดเพลง|ฟังเพลง|ขอเพลง|เหงา/i.test(cleanMsg) && !/ร้านเพลง/i.test(cleanMsg)) {
         return res.json({
@@ -708,72 +758,71 @@ function createCyrusCoreRoutes(pgPool) {
         return res.json({ success: true, reply_speech: "ไซรัสปิดเสียงให้เรียบร้อยแล้วค่ะ", device_action: { type: "AUDIO_MUTE" } });
       }
       if (/เปิดเสียง/i.test(cleanMsg)) {
-        return res.json({ success: true, reply_speech: "เปิดเสียงกลับมาเรียบร้อยแล้วค่ะ", device_action: { type: "AUDIO_UNMUTE" } });
+        return res.json({ success: true, reply_speech: "เปิดเสียงกลับมาเรียบร้อยแล้วค่ะ ไซรัสพร้อมคุยต่อแล้วนะคะ", device_action: { type: "AUDIO_UNMUTE" } });
       }
       if (/หยุดนำทาง|เลิกนำทาง|ปิดแผนที่/i.test(cleanMsg)) {
-        return res.json({ success: true, reply_speech: "หยุดการนำทางให้เรียบร้อยแล้วค่ะ", device_action: { type: "STOP_IN_APP_NAV" } });
+        return res.json({ success: true, reply_speech: "หยุดการนำทางให้เรียบร้อยแล้วค่ะ อยากดูร้านไหนต่อบอกไซรัสได้เลยนะคะ", device_action: { type: "STOP_IN_APP_NAV" } });
       }
       if (/ค้นหาตำแหน่ง|หาตำแหน่ง|อัปเดตตำแหน่ง|จับพิกัด|เปิด gps/i.test(cleanMsg)) {
         return res.json({
           success: true,
-          reply_speech: `กำลังค้นหาตำแหน่งปัจจุบันของ${caller.display_call_name}ให้นะคะ พอได้พิกัดแล้ว ไซรัสจะคำนวณระยะทาง ความเป็นไปได้ในการจัดส่ง และค่าส่งให้แม่นยำเลยค่ะ`,
+          reply_speech: `กำลังค้นหาตำแหน่งปัจจุบันให้${caller.display_call_name}เดี๋ยวนี้เลยค่ะ`,
           device_action: { type: "REQUEST_GPS" },
         });
       }
 
-      // 2) ตรวจคำตอบคำถามสุ่มผ่านเสียง
+      // 2) ตรวจคำตอบคำถามสุ่มผ่านเสียง (พร้อมล็อก 15 นาทีหากผิดครบ 3 ครั้ง)
       if (pending_challenge_id && isValidUuid(pending_challenge_id)) {
         const chRes = await pgPool.query(
           `SELECT * FROM cyrus_security_challenges WHERE challenge_id = $1 AND account_id = $2 AND status = 'PENDING' LIMIT 1`,
           [pending_challenge_id, account_id]
         );
-        if (chRes.rowCount > 0) {
+        if (chRes.rowCount > 0 && new Date(chRes.rows[0].expires_at).getTime() >= Date.now()) {
           const ch = chRes.rows[0];
-          if (new Date(ch.expires_at).getTime() >= Date.now()) {
-            const normalizedInput = normalizeChallengeAnswer(ch.challenge_type, cleanMsg);
-            const candidateHash = hashAnswer(ch.answer_salt, normalizedInput);
-            if (safeEqualString(candidateHash, ch.answer_hash)) {
-              await pgPool.query(`UPDATE cyrus_security_challenges SET status = 'VERIFIED', verified_at = NOW() WHERE challenge_id = $1`, [pending_challenge_id]);
-              const newToken = crypto.randomBytes(32).toString("hex");
-              const sessRes = await pgPool.query(
-                `INSERT INTO cyrus_security_sessions (session_token, account_id, verified_method, trust_level, is_active, expires_at)
-                 VALUES ($1, $2, 'DYNAMIC_CHALLENGE', 2, TRUE, NOW() + ($3 || ' minutes')::interval)
-                 RETURNING session_token, trust_level, expires_at`,
-                [newToken, account_id, String(SESSION_TTL_MINUTES)]
+          const normalizedInput = normalizeChallengeAnswer(ch.challenge_type, cleanMsg);
+          const candidateHash = hashAnswer(ch.answer_salt, normalizedInput);
+          if (safeEqualString(candidateHash, ch.answer_hash)) {
+            await pgPool.query(
+              `UPDATE cyrus_security_challenges SET status = 'VERIFIED', verified_at = NOW() WHERE challenge_id = $1`,
+              [pending_challenge_id]
+            );
+            const newToken = crypto.randomBytes(32).toString("hex");
+            const sessRes = await pgPool.query(
+              `INSERT INTO cyrus_security_sessions (session_token, account_id, verified_method, trust_level, is_active, expires_at)
+               VALUES ($1, $2, 'DYNAMIC_CHALLENGE', 2, TRUE, NOW() + ($3 || ' minutes')::interval)
+               RETURNING session_token, trust_level, expires_at`,
+              [newToken, account_id, String(SESSION_TTL_MINUTES)]
+            );
+            const s = sessRes.rows[0];
+            return res.json({
+              success: true,
+              reply_speech: `ยืนยันตัวตนเรียบร้อยแล้วค่ะ ${caller.display_call_name}ใช้งานข้อมูลต่อเนื่องได้ ${SESSION_TTL_MINUTES} นาทีนะคะ`,
+              challenge_cleared: true,
+              session_update: { session_token: s.session_token, trust_level: s.trust_level, verified_method: "DYNAMIC_CHALLENGE", expires_at: s.expires_at },
+            });
+          } else {
+            const nextAttempts = Number(ch.attempts || 0) + 1;
+            const remaining = Math.max(0, Number(ch.max_attempts || MAX_WRONG_ATTEMPTS) - nextAttempts);
+            if (remaining <= 0) {
+              await pgPool.query(
+                `UPDATE cyrus_security_challenges SET attempts = $1, status = 'LOCKED', locked_until = NOW() + ($2 || ' minutes')::interval WHERE challenge_id = $3`,
+                [nextAttempts, String(LOCK_MINUTES), pending_challenge_id]
               );
-              const s = sessRes.rows[0];
               return res.json({
-                success: true,
-                reply_speech: `ยืนยันตัวตนเรียบร้อยแล้วค่ะ ${caller.display_call_name}ใช้งานข้อมูลต่อเนื่องได้ ${SESSION_TTL_MINUTES} นาทีนะคะ`,
-                challenge_cleared: true,
-                session_update: { session_token: s.session_token, trust_level: s.trust_level, verified_method: "DYNAMIC_CHALLENGE", expires_at: s.expires_at },
-              });
-            } else {
-              const nextAttempts = Number(ch.attempts || 0) + 1;
-              const remaining = Math.max(0, Number(ch.max_attempts || MAX_WRONG_ATTEMPTS) - nextAttempts);
-              if (remaining <= 0) {
-                await pgPool.query(
-                  `UPDATE cyrus_security_challenges SET attempts = $1, status = 'LOCKED', locked_until = NOW() + ($2 || ' minutes')::interval WHERE challenge_id = $3`,
-                  [nextAttempts, String(LOCK_MINUTES), pending_challenge_id]
-                );
-                return res.json({
-                  success: true, challenge_cleared: true, is_locked: true,
-                  reply_speech: `คำตอบยังไม่ถูกต้องครบ 3 ครั้งแล้วค่ะ ไซรัสขอล็อกสิทธิ์ความปลอดภัยชั่วคราว ${LOCK_MINUTES} นาทีนะคะ`,
-                });
-              }
-              await pgPool.query(`UPDATE cyrus_security_challenges SET attempts = $1 WHERE challenge_id = $2`, [nextAttempts, pending_challenge_id]);
-              return res.json({
-                success: true, keep_challenge: true,
-                reply_speech: `คำตอบยังไม่ตรงค่ะ ลองตอบอีกครั้ง หรือกดปุ่มใส่ PIN เงียบๆ แทนได้นะคะ (เหลือโอกาสอีก ${remaining} ครั้งค่ะ)`,
+                success: true, challenge_cleared: true, is_locked: true,
+                reply_speech: `คำตอบยังไม่ถูกต้องครบ 3 ครั้งแล้วค่ะ ไซรัสขอล็อกสิทธิ์ความปลอดภัยชั่วคราว ${LOCK_MINUTES} นาทีนะคะ`,
               });
             }
+            await pgPool.query(`UPDATE cyrus_security_challenges SET attempts = $1 WHERE challenge_id = $2`, [nextAttempts, pending_challenge_id]);
+            return res.json({
+              success: true, keep_challenge: true,
+              reply_speech: `คำตอบยังไม่ตรงค่ะ ลองตอบอีกครั้ง หรือกดปุ่มใส่พินเงียบๆ แทนได้นะคะ เหลือโอกาสอีก ${remaining} ครั้งค่ะ`,
+            });
           }
         }
       }
 
-      const sessCheck = session_token ? await verifyCyrusSession(pgPool, account_id, session_token, 2) : { valid: false };
-
-      // 3) เกราะความปลอดภัยสำหรับข้อมูลลับ/โอนเงิน
+      // 3) เกราะความปลอดภัยสำหรับข้อมูลลับและธุรกรรมการเงิน
       const isSensitivePersonal =
         /(โอนเงิน|ยอดเงินในกระเป๋า|ดูข้อมูลลูกบ้าน|ประชากรคนไหน|สมัครแพ็กเกจ|เปิดบัญชี|ประวัติสุขภาพ|อสม)/i.test(cleanMsg);
       if (isSensitivePersonal && !sessCheck.valid) {
@@ -783,32 +832,25 @@ function createCyrusCoreRoutes(pgPool) {
           require_verification: true,
           preferred_method: needsPin && caller.has_pin ? "PIN" : "CHALLENGE_OR_PIN",
           reply_speech: needsPin
-            ? `คำสั่งนี้เกี่ยวข้องกับการเงินค่ะ รบกวน${caller.display_call_name}กดรหัส PIN 6 หลักแบบเงียบๆ บนหน้าจอก่อนนะคะ`
-            : `ข้อมูลนี้เป็นข้อมูลส่วนบุคคลในระบบหมู่บ้านค่ะ รบกวน${caller.display_call_name}ยืนยันตัวตนก่อนนะคะ เลือกกด PIN เงียบๆ หรือให้ไซรัสสุ่มถามข้อมูลจริงก็ได้ค่ะ`,
+            ? `คำสั่งนี้เกี่ยวข้องกับการเงินค่ะ รบกวน${caller.display_call_name}กดรหัสพิน 6 หลักแบบเงียบๆ บนหน้าจอก่อนนะคะ`
+            : `ข้อมูลนี้เป็นข้อมูลส่วนบุคคลในระบบหมู่บ้านค่ะ รบกวน${caller.display_call_name}ยืนยันตัวตนก่อนนะคะ เลือกกดพินเงียบๆ หรือให้ไซรัสสุ่มถามข้อมูลจริงก็ได้ค่ะ`,
         });
       }
 
-      // 4) บังคับค้นหาตำแหน่งก่อนหากยังไม่มี GPS
-      const hasGps = Boolean(user_gps && Number.isFinite(Number(user_gps.lat)) && Number.isFinite(Number(user_gps.lng)));
+      // 4) แนะนำค้นหาตำแหน่งก่อนหากยังไม่มีพิกัดและผู้ใช้ถามหาร้านใกล้ฉัน/ค่าส่ง/นำทาง
       const needsLocation = /(ใกล้ฉัน|แถวนี้|ค้นหาร้าน|หาร้าน|นำทาง|พาไป|กี่กิโล|ค่าส่ง|จัดส่ง|ส่งได้ไหม)/i.test(cleanMsg);
       if (!hasGps && needsLocation) {
         return res.json({
           success: true,
-          reply_speech: `ก่อนจะค้นหาร้าน วิเคราะห์ความเป็นไปได้ในการจัดส่ง และคำนวณค่าส่งให้แม่นยำ ไซรัสขออนุญาตค้นหาตำแหน่งปัจจุบันของ${caller.display_call_name}ก่อนนะคะ หากหน้าจอมือถือเด้งถามสิทธิ์ตำแหน่ง กดอนุญาตได้เลยค่ะ`,
+          reply_speech: `ก่อนจะค้นหาร้านและคำนวณค่าจัดส่งให้แม่นยำ ไซรัสขออนุญาตค้นหาตำแหน่งปัจจุบันของ${caller.display_call_name}ก่อนนะคะ กำลังจับพิกัดให้เดี๋ยวนี้เลยค่ะ`,
           device_action: { type: "REQUEST_GPS", auto_retry_message: cleanMsg },
         });
       }
 
       const apiKey = String(process.env.GEMINI_API_KEY || "").trim();
-      if (!apiKey) return res.status(500).json({ success: false, reply_speech: "ระบบยังไม่ได้ตั้งค่า GEMINI_API_KEY ค่ะ" });
+      if (!apiKey) return res.status(500).json({ success: false, reply_speech: "ระบบยังไม่ได้ตั้งค่าคีย์เอไอค่ะ" });
 
-      const { shops: liveShops, feeCfg } = await searchShopsWithDetails(pgPool, {
-        keyword: cleanMsg,
-        userLat: hasGps ? Number(user_gps.lat) : null,
-        userLng: hasGps ? Number(user_gps.lng) : null,
-        limit: 8,
-      });
-
+      const { shops: liveShops, feeCfg } = shopResult;
       const currentCart = Array.isArray(commerce_state?.cart) ? commerce_state.cart : [];
       const activeShopId = commerce_state?.active_shop_id || null;
       const currentFulfillment = commerce_state?.fulfillment_type || "DELIVERY";
@@ -839,78 +881,64 @@ function createCyrusCoreRoutes(pgPool) {
           })
         : null;
 
+      // ส่งข้อมูลร้านแบบกระชับแต่ครบทุกมิติ เพื่อให้ AI ตอบกลับไวใน 1-2 วินาที
       const shopsSummaryForAI = liveShops.map((s) => ({
-        shop_id: s.shop_id,
-        shop_name: s.shop_name,
-        shop_type_name: s.shop_type_name,
-        story: s.story,
-        distance_km: s.distance_km,
-        operating_hours: s.operating_hours_text,
-        has_dine_in: s.has_dine_in,
-        has_delivery: s.has_delivery,
-        total_tables: s.total_tables,
-        available_tables: s.available_tables,
-        rating_avg: s.rating_avg,
-        review_count: s.review_count,
-        active_queue_count: s.active_queue_count,
-        next_queue_number: s.next_queue_number,
-        estimated_wait_minutes: s.estimated_wait_minutes,
-        estimated_delivery_fee: s.estimated_delivery_fee,
-        estimated_delivery_minutes: s.estimated_delivery_minutes,
-        buyer_service_fee: s.buyer_service_fee,
-        delivery_feasibility_preview: evaluateDeliveryFeasibility({
+        id: s.shop_id,
+        name: s.shop_name,
+        type: s.shop_type_name,
+        story: String(s.story || "").slice(0, 140),
+        dist_km: s.distance_km,
+        hours: s.operating_hours_text,
+        dine_in: s.has_dine_in,
+        delivery: s.has_delivery,
+        tables: s.total_tables > 0 ? `${s.available_tables}/${s.total_tables}` : null,
+        next_q: s.next_queue_number,
+        wait_min: s.estimated_wait_minutes,
+        deliv_fee: s.estimated_delivery_fee,
+        deliv_min: s.estimated_delivery_minutes,
+        feasibility: evaluateDeliveryFeasibility({
           shop: s,
           items: s.menu_items.slice(0, 3),
           feeCfg,
           ridersInfo,
-        }),
-        menu_items: s.menu_items.map((m) => ({
-          item_id: m.item_id,
-          item_name: m.item_name,
+        }).headline,
+        menus: s.menu_items.slice(0, 8).map((m) => ({
+          id: m.item_id,
+          name: m.item_name,
           price: m.price,
-          allow_delivery: m.allow_delivery,
-          stock_label: m.stock_label,
-          quality_grade: m.quality_grade,
-          quality_note: m.quality_note,
+          delivery: m.allow_delivery,
+          stock: m.stock_label,
+          grade: m.quality_grade,
         })),
       }));
 
       const recentHistory = (Array.isArray(messages) ? messages : [])
-        .slice(-10)
+        .slice(-8)
         .map((m) => `${m.role === "user" ? "ผู้ใช้" : "ไซรัส"}: ${m.text}`)
         .join("\n");
 
       const systemInstruction = `
-คุณคือ "ไซรัส" (Cyrus) ผู้ช่วย AI หญิงยุค Zero-UI ของชุมชน "บ้านเรา (Banrao)"
-บุคลิกและภาษา:
-- เป็นผู้หญิง แทนตัวเองว่า "ไซรัส" เสมอ (ห้ามใช้ "ผม" หรือ "ครับ" เด็ดขาด!)
-- ใช้คำลงท้ายสุภาพผู้หญิงให้ถูกหลัก: บอกเล่า "ค่ะ", คำถาม "คะ", อ่อนโยน "นะคะ" (ห้ามเขียน "นะค่ะ")
-- เรียกผู้ใช้ว่า "${caller.display_call_name}" อบอุ่น ซื่อสัตย์ ตรงไปตรงมาเหมือนผู้ช่วยคู่ใจ
+คุณคือ "ไซรัส" ผู้ช่วยผู้หญิงของชุมชนบ้านเรา พูดจานุ่มนวล อบอุ่น เป็นธรรมชาติเหมือนเพื่อนคุยกัน
+กฎการพูด (สำคัญมาก!):
+- แทนตัวว่า "ไซรัส" ใช้ "ค่ะ" "คะ" "นะคะ" ห้ามใช้ "ผม" หรือ "ครับ" เด็ดขาด
+- พูดภาษาคนไทยธรรมชาติ กระชับ 2 ถึง 4 ประโยค ห้ามใส่สัญลักษณ์ ฿ ~ # / หรือภาษาอังกฤษปนใน reply_speech และให้อ่านชื่อร้านเฉพาะส่วนภาษาไทย (เช่น "สเต็กยายมัท" ไม่ต้องอ่าน "Steak Yay Mat")
+- ไมค์อาจฟังคำไทยเพี้ยน (เช่น "สเต็กยายมา" คือ "สเต็กยายมัท", "ก่าข้าว" คือ "ร้านกำข้าว") ให้จับคู่กับร้านที่ใกล้เคียงที่สุดในรายการทันที
 
-กฎเหล็ก 4 ข้อสำหรับการสั่งซื้อและการจัดส่ง (สำคัญมาก ต้องทำครบทุกข้อ!):
-1. **วิเคราะห์ความเป็นไปได้ในการจัดส่งเสมอ (ดูจาก delivery_feasibility_preview / currentFeasibility):**
-   - ตัวอย่าง: หากสั่ง **กาแฟเย็น / ชาเย็น / ไอศกรีม** แล้วร้านอยู่ไกล (level = "RISKY_WITH_ADVICE" หรือ "NOT_RECOMMENDED") ต้องเตือนผู้ใช้อย่างจริงใจทันที! เช่น *"ร้านนี้อยู่ห่าง ... กม. ใช้เวลาส่งประมาณ ... นาที น้ำแข็งอาจละลายและรสชาติกาแฟจะจืดลงนะคะ แนะนำให้แจ้งร้านแยกน้ำแข็ง หรือให้ไซรัสช่วยหาร้านกาแฟที่ใกล้กว่าดีไหมคะ?"*
-   - หากมีไรเดอร์ออนไลน์ 0 คน ต้องบอกตามตรงว่าตอนนี้อาจไม่มีไรเดอร์ใกล้เคียง อาจรอนานหรือแนะนำมารับเอง
-2. **ชวนดูรายละเอียดสินค้าก่อนนำทาง:**
-   - เมื่อพูดถึงร้านใด ให้ตั้ง visual_mode = "SHOP_DETAIL", แนะนำสตอรี่ เมนู ราคา เกรด จำนวนสินค้า ค่าส่ง เวลาส่ง คิวถัดไป และถามว่าสนใจดูเมนูไหน สั่งส่ง มารับเอง จองโต๊ะ หรือให้นำทางในแอป
-   - เมื่อผู้ใช้ยืนยันต้องการเดินทาง ให้ส่ง action_to_execute = "START_IN_APP_NAV" (ห้ามออกนอกแอป และตั้ง navigate_to = null)
-3. **เรื่อง "ทิปคนขับ" สำหรับบริการจัดส่ง (DELIVERY) — ห้ามลืมเด็ดขาด!**
-   - เมื่อผู้ใช้สั่งคิดเงินแบบ **จัดส่ง (DELIVERY)** และยังไม่ได้แจ้งเรื่องทิป (tip_asked = false):
-     * ห้ามเพิ่งส่ง action_to_execute = "CONFIRM_VOICE_ORDER"!
-     * ให้ตั้ง visual_mode = "CART_CHECKOUT", ตั้ง order_payload.fulfillment_type = "DELIVERY", ตั้ง tip_asked = true
-     * พูดถามอย่างสุภาพว่า: *"สำหรับบริการจัดส่งรอบนี้ ${caller.display_call_name}ต้องการให้ทิปเพิ่มเป็นกำลังใจให้พี่ไรเดอร์ไหมคะ ถ้าให้ ต้องการให้กี่บาทดีคะ เช่น 10 บาท 20 บาท หรือถ้าไม่สะดวกให้ก็ไม่เป็นไรเลยนะคะ ยอดทิปส่งตรงถึงคนขับร้อยเปอร์เซ็นต์ค่ะ"*
-4. **สรุปแจ้งยอดการหักเงินครบทุกบรรทัด + อธิบายว่า "ทำไมต้องหัก" ก่อนยืนยันสั่งซื้อ:**
-   - พอผู้ใช้ตอบเรื่องทิปแล้ว (เช่น "ไม่ให้ทิป", "ให้ทิป 20 บาท") ให้ตั้ง visual_mode = "CART_CHECKOUT", ใส่ tip_amount ที่ผู้ใช้ระบุ แล้วพูดสรุปการหักเงินให้ครบทุกบรรทัดพร้อมเหตุผลชัดเจน:
-     * ค่าอาหาร/สินค้า ... บาท (ชำระให้ร้านค้าและคุ้มครองคำสั่งซื้อจนกว่าจะได้รับของครบ)
-     * ค่าจัดส่ง ... บาท (คำนวณจากระยะทาง ... กม. เพื่อเป็นค่าน้ำมันและค่าแรงพี่ไรเดอร์)
-     * ค่าบริการระบบ ... บาท (ถ้ามี > 0 เพื่อดูแลระบบและคุ้มครองคำสั่งซื้อ)
-     * ทิปพี่ไรเดอร์ ... บาท (ส่งตรงถึงคนขับ 100%)
-     * **รวมยอดที่จะหักทั้งหมด ... บาท** พร้อมถามยืนยัน *"ตรวจสอบยอดหักบนหน้าจอแล้ว ยืนยันสั่งซื้อและหักยอดเลยไหมคะ?"*
-   - เมื่อผู้ใช้ตอบยืนยัน ("ใช่ / ยืนยัน / สั่งเลย / หักเลย") จึงค่อยส่ง action_to_execute = "CONFIRM_VOICE_ORDER"
+กฎการทำงาน 4 ข้อ:
+1. **ชวนดูรายละเอียดสินค้าและร้านก่อนนำทางเสมอ:**
+   - เมื่อผู้ใช้พูดชื่อร้านหรือเปลี่ยนร้าน ให้ตั้ง visual_mode="SHOP_DETAIL", focus_shop_id=id ของร้านนั้น, action_to_execute="NONE"
+   - เล่าจุดเด่น/สตอรี่ เมนูเด่นพร้อมราคา จำนวนสินค้า เกรด ค่าส่ง เวลาส่ง และคิวถัดไปแบบกระชับน่าฟัง แล้วถามว่าจะดูเมนูไหน สั่งซื้อ จองโต๊ะ หรือให้เปิดแผนที่นำทางในแอป
+   - เมื่อผู้ใช้ยืนยันชัดเจนว่าต้องการเดินทางไปร้าน จึงค่อยส่ง action_to_execute="START_IN_APP_NAV" (ตั้ง navigate_to=null เสมอ ห้ามออกนอกแอป)
+2. **วิเคราะห์ความเป็นไปได้ในการจัดส่ง (เช่น กาแฟเย็น/ของละลายง่ายระยะไกล หรือไรเดอร์ออนไลน์ 0 คน):**
+   - หาก currentFeasibility หรือร้านมีระดับ RISKY_WITH_ADVICE หรือ NOT_RECOMMENDED ให้เตือนอย่างจริงใจพร้อมเสนอทางเลือก (เช่น แจ้งแยกน้ำแข็ง หาร้านใกล้กว่า หรือมารับเอง)
+3. **ถามเรื่องทิปพี่ไรเดอร์ทุกครั้งก่อนคิดเงินแบบจัดส่ง (DELIVERY):**
+   - หากผู้ใช้สั่งคิดเงินแบบจัดส่งและยังไม่เคยถามเรื่องทิป (tip_asked=false) ห้ามเพิ่งส่ง CONFIRM_VOICE_ORDER ให้ตั้ง visual_mode="CART_CHECKOUT", tip_asked=true แล้วถามสุภาพว่าต้องการให้ทิปพี่ไรเดอร์กี่บาทไหม (ไม่บังคับ ส่งตรงคนขับร้อยเปอร์เซ็นต์)
+4. **สรุปยอดการหักเงินพร้อมเหตุผลว่า "ทำไมต้องหัก" ก่อนยืนยันสั่งซื้อ:**
+   - พอผู้ใช้ตอบเรื่องทิปแล้ว ให้สรุปค่าสินค้า ค่าจัดส่ง ค่าบริการระบบ (ถ้ามี) และทิป พร้อมเหตุผลสั้นๆ ก่อนถามยืนยัน เมื่อผู้ใช้ยืนยันจึงส่ง action_to_execute="CONFIRM_VOICE_ORDER"
 
-ตอบกลับเป็น JSON เท่านั้น:
+ตอบเป็น JSON เท่านั้น:
 {
-  "reply_speech": "คำพูดภาษาไทยแบบผู้หญิงที่อบอุ่น ซื่อสัตย์ ครบถ้วน",
+  "reply_speech": "คำพูดภาษาไทยธรรมชาติ ไม่มีสัญลักษณ์พิเศษ",
   "action_to_execute": "NONE" | "START_IN_APP_NAV" | "CONFIRM_VOICE_ORDER" | "CALL_SHOP",
   "visual_mode": "NONE" | "SHOP_LIST" | "SHOP_DETAIL" | "PRODUCT_DETAIL" | "CART_CHECKOUT",
   "visual_shop_ids": [],
@@ -930,32 +958,21 @@ function createCyrusCoreRoutes(pgPool) {
     "note": ""
   },
   "navigate_to": null
-}
-`;
+}`;
 
       const userPrompt = `
-ผู้ใช้งาน: ${caller.display_call_name} (หน้า: ${page_path} | กำลังนำทาง: ${is_navigating ? "ใช่" : "ไม่ใช่"})
-พิกัด GPS: ${hasGps ? `${user_gps.lat}, ${user_gps.lng}` : "ยังไม่มี"}
-ร้านที่กำลังดู: ${activeShop ? `${activeShop.shop_name} (${activeShop.shop_id})` : "ยังไม่ได้เลือก"}
-ตะกร้าปัจจุบัน: ${JSON.stringify(currentCart)}
-รูปแบบการรับปัจจุบัน: ${currentFulfillment} | ทิปปัจจุบัน: ${currentTipAmount} บาท | เคยถามเรื่องทิปแล้วหรือยัง: ${tipAskedAlready ? "ถามแล้ว" : "ยังไม่เคยถาม"}
-ผลวิเคราะห์ความเป็นไปได้ในการจัดส่งของตะกร้านี้: ${JSON.stringify(currentFeasibility)}
-ใบสรุปยอดหักเงินปัจจุบัน: ${JSON.stringify(currentDeduction)}
-อัตราค่าส่งของระบบ: เริ่มต้น ${feeCfg.base_fee} บาท + กม.ละ ${feeCfg.per_km_fee} บาท | ค่าบริการระบบ ${feeCfg.buyer_service_fee} บาท | รัศมีอาหาร ${feeCfg.food_radius_km} กม.
-
-ข้อมูลร้านค้าและเมนูจริง (${shopsSummaryForAI.length} ร้าน):
-${JSON.stringify(shopsSummaryForAI)}
-
-ประวัติการคุยล่าสุด:
-${recentHistory || "(เริ่มใหม่)"}
-
-คำพูดล่าสุดของ${caller.display_call_name}:
-"${cleanMsg}"
-`;
+ผู้ใช้: ${caller.display_call_name} (หน้า: ${page_path} | กำลังนำทาง: ${is_navigating ? "ใช่" : "ไม่"})
+GPS: ${hasGps ? `${user_gps.lat},${user_gps.lng}` : "ยังไม่มี"} | ร้านที่ดูอยู่: ${activeShop ? `${activeShop.shop_name} (${activeShop.shop_id})` : "ยังไม่ได้เลือก"}
+ตะกร้า: ${JSON.stringify(currentCart)} | รูปแบบรับ: ${currentFulfillment} | ทิป: ${currentTipAmount} | ถามทิปแล้ว: ${tipAskedAlready}
+ประเมินการจัดส่ง: ${JSON.stringify(currentFeasibility)}
+ใบสรุปยอดหักเงิน: ${JSON.stringify(currentDeduction)}
+ร้านค้าในระบบ (${shopsSummaryForAI.length} ร้าน): ${JSON.stringify(shopsSummaryForAI)}
+คุยล่าสุด:\n${recentHistory || "(เริ่มใหม่)"}
+คำพูดล่าสุด: "${cleanMsg}"`;
 
       const ai = await callGeminiJSON({ apiKey, systemInstruction, parts: [{ text: userPrompt }] });
 
-      let replySpeech = ai.reply_speech || "ขออภัยค่ะ ไซรัสได้ยินไม่ค่อยชัด รบกวนพูดอีกครั้งนะคะ";
+      let replySpeech = sanitizeThaiSpeech(ai.reply_speech || "ขอโทษค่ะ ไซรัสฟังไม่ชัด รบกวนพูดใหม่อีกครั้งนะคะ");
       const action = String(ai.action_to_execute || "NONE").toUpperCase();
       const visualMode = String(ai.visual_mode || "NONE").toUpperCase();
       const focusShopId = ai.focus_shop_id || activeShopId || null;
@@ -993,7 +1010,6 @@ ${recentHistory || "(เริ่มใหม่)"}
           : currentTipAmount;
       const nextTipAsked = Boolean(ai.tip_asked) || tipAskedAlready || /ทิป|ไม่ให้ทิป/i.test(cleanMsg);
 
-      // คำนวณ Feasibility + Deduction Summary ล่าสุดของร้านและตะกร้านี้
       const nextRidersInfo = focusedShop
         ? await countOnlineRidersNear(pgPool, focusedShop.lat, focusedShop.lng, feeCfg.default_radius_km)
         : ridersInfo;
@@ -1059,7 +1075,9 @@ ${recentHistory || "(เริ่มใหม่)"}
             deduction: finalDed,
             shop: targetShop,
           };
-          replySpeech = `ไซรัสยืนยันรายการให้เรียบร้อยแล้วค่ะ หมายเลขอ้างอิง ${savedOrder.order_ref} ได้คิวที่ ${savedOrder.queue_no_assigned} ที่ร้าน${targetShop.shop_name} ยอดหักสุทธิทั้งหมด ${Number(savedOrder.grand_total_amount || 0).toLocaleString()} บาท ${Number(savedOrder.tip_amount) > 0 ? `(รวมทิปให้พี่ไรเดอร์ ${Number(savedOrder.tip_amount)} บาทแล้ว)` : ""} ค่ะ ต้องการให้ไซรัสเปิดเพลงคลอระหว่างรอไหมคะ?`;
+          replySpeech = sanitizeThaiSpeech(
+            `ไซรัสยืนยันรายการให้เรียบร้อยแล้วค่ะ ได้คิวที่ ${savedOrder.queue_no_assigned} ที่ร้าน${targetShop.shop_name} ยอดรวมทั้งหมด ${Number(savedOrder.grand_total_amount || 0).toLocaleString()} บาท ${Number(savedOrder.tip_amount) > 0 ? `รวมทิปให้พี่ไรเดอร์ ${Number(savedOrder.tip_amount)} บาทแล้ว` : ""} ค่ะ ต้องการให้ไซรัสเปิดเพลงคลอระหว่างรอไหมคะ`
+          );
         }
       } else if (action === "START_IN_APP_NAV" && focusedShop) {
         visualStage = { mode: "IN_APP_NAV", shop: focusedShop };

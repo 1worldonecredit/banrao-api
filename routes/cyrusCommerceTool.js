@@ -44,6 +44,13 @@ function ensureCommerceVoiceSchema(pgPool) {
           status VARCHAR(30) NOT NULL DEFAULT 'CONFIRMED',
           created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         );
+        ALTER TABLE cyrus_voice_orders
+          ADD COLUMN IF NOT EXISTS delivery_fee_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS buyer_service_fee NUMERIC(12,2) NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS tip_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS grand_total_amount NUMERIC(12,2) NOT NULL DEFAULT 0,
+          ADD COLUMN IF NOT EXISTS delivery_feasibility_json JSONB,
+          ADD COLUMN IF NOT EXISTS queue_no_assigned INT;
       `)
       .catch((err) => {
         console.error("[ensureCommerceVoiceSchema] warning:", err.message);
@@ -74,14 +81,14 @@ function calcDistanceKm(lat1, lng1, lat2, lng2) {
 }
 
 function formatOperatingHours(opHours) {
-  if (!opHours) return "เปิดให้บริการทุกวัน";
+  if (!opHours) return "สอบถามเวลาเปิด-ปิดกับร้าน";
   if (typeof opHours === "string") return opHours;
-  if (opHours.open && opHours.close) return `${opHours.open} ถึง ${opHours.close}`;
-  if (opHours.open_time && opHours.close_time) return `${opHours.open_time} ถึง ${opHours.close_time}`;
+  if (opHours.open && opHours.close) return `${opHours.open} - ${opHours.close}`;
+  if (opHours.open_time && opHours.close_time) return `${opHours.open_time} - ${opHours.close_time}`;
   return "เปิดให้บริการทุกวัน";
 }
 
-// คำนวณความคล้ายของคำไทย (ช่วยแก้เคสไมค์ฟังเพี้ยน เช่น "สเต็กยายมา" -> "สเต็กยายมัท")
+// คำนวณความคล้ายของคำไทย (แก้เคสไมค์ฟังเพี้ยน เช่น "สเต็กยายมา" -> "สเต็กยายมัท")
 function thaiSimilarityScore(queryText, targetText) {
   const a = String(queryText || "").toLowerCase().replace(/[^ก-๙a-z0-9]/g, "");
   const b = String(targetText || "").toLowerCase().replace(/[^ก-๙a-z0-9]/g, "");
@@ -97,7 +104,7 @@ function thaiSimilarityScore(queryText, targetText) {
   return ratio >= 0.45 ? Math.round(ratio * 8) : 0;
 }
 
-// โหลดข้อมูลร้านค้า เมนู รีวิว แกลเลอรี และค่าส่งพร้อมกันทั้งหมด + จำใน Cache 45 วินาที
+// โหลดค่าจัดส่ง + รัศมี + ร้านค้า + เมนู + รีวิว + แกลเลอรี พร้อมกันทีเดียว (Promise.all) + แคช 45 วินาที
 async function loadCachedRawCatalog(pgPool) {
   const now = Date.now();
   if (rawCatalogCache.data && now < rawCatalogCache.expiresAt) {
@@ -109,12 +116,17 @@ async function loadCachedRawCatalog(pgPool) {
   const [feeRes, radRes, shopsRes, itemsRes, reviewsRes, galleryRes] = await Promise.all([
     pgPool
       .query(
-        `SELECT delivery_base_fee, delivery_per_km_fee, buyer_service_fee, sla_prep_minutes, sla_pack_minutes
-         FROM sys_shop_fee_settings ORDER BY setting_id DESC LIMIT 1`
+        `SELECT delivery_base_fee, delivery_per_km_fee, buyer_service_fee,
+                sla_prep_minutes, sla_pack_minutes
+         FROM sys_shop_fee_settings
+         ORDER BY setting_id DESC LIMIT 1`
       )
       .catch(() => ({ rows: [] })),
     pgPool
-      .query(`SELECT default_radius_km, food_radius_km, freight_radius_km FROM sys_shipper_settings LIMIT 1`)
+      .query(
+        `SELECT default_radius_km, food_radius_km, freight_radius_km
+         FROM sys_shipper_settings LIMIT 1`
+      )
       .catch(() => ({ rows: [] })),
     pgPool.query(`
       SELECT s.shop_id, s.shop_name, s.description, s.story_text,
@@ -151,13 +163,21 @@ async function loadCachedRawCatalog(pgPool) {
       FROM shop_menu_items
       WHERE COALESCE(is_available, TRUE) = TRUE
       ORDER BY created_at ASC
-      LIMIT 500
+      LIMIT 600
     `),
     pgPool
-      .query(`SELECT shop_id, rating_overall::float AS rating, comment FROM shop_reviews ORDER BY created_at DESC LIMIT 80`)
+      .query(
+        `SELECT shop_id, rating_overall::float AS rating, comment, created_at
+         FROM shop_reviews
+         ORDER BY created_at DESC LIMIT 120`
+      )
       .catch(() => ({ rows: [] })),
     pgPool
-      .query(`SELECT shop_id, image_url FROM shop_galleries ORDER BY sort_order ASC, created_at ASC LIMIT 200`)
+      .query(
+        `SELECT shop_id, image_url
+         FROM shop_galleries
+         ORDER BY sort_order ASC, created_at ASC LIMIT 240`
+      )
       .catch(() => ({ rows: [] })),
   ]);
 
@@ -169,9 +189,9 @@ async function loadCachedRawCatalog(pgPool) {
     buyer_service_fee: Number(f.buyer_service_fee ?? 0),
     sla_prep_minutes: Number(f.sla_prep_minutes ?? 10),
     sla_pack_minutes: Number(f.sla_pack_minutes ?? 5),
-    food_radius_km: Number(rad.food_radius_km || 10),
-    default_radius_km: Number(rad.default_radius_km || 15),
-    freight_radius_km: Number(rad.freight_radius_km || 30),
+    food_radius_km: Number(rad.food_radius_km) > 0 ? Number(rad.food_radius_km) : 10,
+    default_radius_km: Number(rad.default_radius_km) > 0 ? Number(rad.default_radius_km) : 15,
+    freight_radius_km: Number(rad.freight_radius_km) > 0 ? Number(rad.freight_radius_km) : 30,
   };
 
   const itemsByShop = {};
@@ -192,18 +212,19 @@ async function loadCachedRawCatalog(pgPool) {
       stock_label:
         it.stock_qty !== null && it.stock_qty !== undefined
           ? Number(it.stock_qty) > 0
-            ? `เหลือ ${it.stock_qty} ชิ้น`
-            : "หมดชั่วคราว"
-          : "พร้อมขาย",
-      quality_grade: it.quality_grade || "คัดสรรชุมชน",
+            ? `คงเหลือ ${it.stock_qty} ชิ้น`
+            : "สินค้าหมดชั่วคราว"
+          : "มีสินค้าพร้อมจำหน่าย",
+      quality_grade: it.quality_grade || "มาตรฐานคัดสรรชุมชน",
       quality_note: it.quality_note || it.description || "สดใหม่ ทำตามออเดอร์",
+      weight_grams: it.weight_grams || null,
     });
   }
 
   const reviewsByShop = {};
   for (const rv of reviewsRes.rows || []) {
     if (!reviewsByShop[rv.shop_id]) reviewsByShop[rv.shop_id] = [];
-    if (reviewsByShop[rv.shop_id].length < 2) reviewsByShop[rv.shop_id].push(rv);
+    if (reviewsByShop[rv.shop_id].length < 3) reviewsByShop[rv.shop_id].push(rv);
   }
 
   const galleryByShop = {};
@@ -224,19 +245,20 @@ async function loadCachedRawCatalog(pgPool) {
   return data;
 }
 
+// ตรวจจำนวนไรเดอร์ที่ออนไลน์จริงในพื้นที่ (แคช 30 วินาที)
 async function countOnlineRidersNear(pgPool, shopLat, shopLng, maxRadiusKm = 15) {
   try {
     const now = Date.now();
     let allOnline = ridersCache.rows;
     if (now >= ridersCache.expiresAt) {
-      const res = await pgPool.query(`
-        SELECT shipper_id,
-               COALESCE(live_lat, current_lat) AS lat,
-               COALESCE(live_lng, current_lng) AS lng
-        FROM shipper_profiles
-        WHERE COALESCE(is_online, FALSE) = TRUE
-          AND COALESCE(UPPER(approval_status), 'APPROVED') = 'APPROVED'
-      `);
+      const res = await pgPool.query(
+        `SELECT shipper_id,
+                COALESCE(live_lat, current_lat) AS lat,
+                COALESCE(live_lng, current_lng) AS lng
+         FROM shipper_profiles
+         WHERE COALESCE(is_online, FALSE) = TRUE
+           AND COALESCE(UPPER(approval_status), 'APPROVED') = 'APPROVED'`
+      );
       allOnline = res.rows || [];
       ridersCache = { rows: allOnline, expiresAt: now + 30000 };
     }
@@ -253,91 +275,191 @@ async function countOnlineRidersNear(pgPool, shopLat, shopLng, maxRadiusKm = 15)
   }
 }
 
+// วิเคราะห์ความอ่อนไหวของสินค้าครบทั้ง 4 กลุ่ม (กาแฟเย็น/ไอศกรีม, อาหารร้อน/ก๋วยเตี๋ยว, อาหารสด, ของแห้ง/ของใช้)
 function classifyItemsSensitivity(items = [], shopTypeName = "", shopName = "") {
-  const combined = [...items.map((i) => `${i.item_name || ""}`), shopTypeName, shopName].join(" ").toLowerCase();
-  if (/(กาแฟ|คาเฟ่|ชาเย็น|ชาเขียว|ชาไทย|ชานม|ไข่มุก|โกโก้|น้ำปั่น|สมูทตี้|ไอศกรีม|บิงซู|coffee|cafe)/i.test(combined)) {
+  const combined = [
+    ...items.map((i) => `${i.item_name || ""} ${i.description || ""}`),
+    shopTypeName,
+    shopName,
+  ]
+    .join(" ")
+    .toLowerCase();
+
+  if (
+    /(กาแฟ|คาเฟ่|เอสเปรสโซ|อเมริกาโน|ลาเต้|คาปูชิโน|มัทฉะ|ชาเย็น|ชาเขียว|ชาไทย|ชานม|ไข่มุก|โกโก้|นมเย็น|น้ำปั่น|สมูทตี้|ไอศกรีม|ไอติม|บิงซู|น้ำแข็งไส|coffee|cafe|ice)/i.test(
+      combined
+    )
+  ) {
     return {
       group: "COLD_MELTING",
-      label: "เครื่องดื่มเย็นหรือของละลายง่าย",
+      label: "เครื่องดื่มเย็น / กาแฟ / ของละลายง่าย",
       safe_km: 3.5,
       max_km: 8,
-      advice: "แนะนำให้แจ้งร้านแยกน้ำแข็งเพื่อไม่ให้รสชาติจืดลงค่ะ",
+      advice: "แนะนำให้แจ้งร้านแยกน้ำแข็งและแยกช็อตกาแฟ เพื่อไม่ให้น้ำแข็งละลายจนเสียรสชาติค่ะ",
     };
   }
-  if (/(ก๋วยเตี๋ยว|บะหมี่|ต้มยำ|สเต็ก|ของทอด|ไก่ทอด|หมูกระทะ|ชาบู)/i.test(combined)) {
+
+  if (
+    /(ก๋วยเตี๋ยว|บะหมี่|ราเมง|เย็นตาโฟ|สุกี้|ต้มยำ|ต้มแซ่บ|แกง|สเต็ก|ของทอด|ไก่ทอด|เฟรนช์ฟราย|หมูกระทะ|ชาบู)/i.test(
+      combined
+    )
+  ) {
     return {
       group: "HOT_SOUP_CRISPY",
-      label: "อาหารร้อนหรือของทอด",
+      label: "อาหารร้อน / เมนูเส้น / ของทอด",
       safe_km: 5,
       max_km: 12,
-      advice: "แนะนำให้แจ้งร้านแยกน้ำซุปหรือแยกซอสค่ะ",
+      advice: "แนะนำให้แจ้งร้านแยกน้ำซุปหรือแยกซอส เพื่อให้เส้นไม่อืดและยังคงความอร่อยค่ะ",
     };
   }
+
+  if (/(อาหาร|ข้าว|ส้มตำ|ยำ|กะเพรา|ผัด|กับข้าว|ผลไม้|ผักสด|เนื้อสด)/i.test(combined)) {
+    return {
+      group: "FRESH_FOOD",
+      label: "อาหารสด / อาหารปรุงสุก",
+      safe_km: 6,
+      max_km: 15,
+      advice: "จัดส่งได้ตามปกติ แต่อาจใช้เวลารอตามระยะทางและคิวร้านค่ะ",
+    };
+  }
+
   return {
-    group: "FRESH_FOOD",
-    label: "อาหารและสินค้าทั่วไป",
-    safe_km: 8,
-    max_km: 20,
-    advice: "จัดส่งได้สะดวกตามปกติค่ะ",
+    group: "DRY_GENERAL",
+    label: "สินค้าทั่วไป / ของชำ / ของใช้",
+    safe_km: 15,
+    max_km: 30,
+    advice: "สินค้าทนต่อการขนส่ง สามารถจัดส่งในระยะไกลได้ค่ะ",
   };
 }
 
-function evaluateDeliveryFeasibility({ shop, items = [], feeCfg, ridersInfo = { nearby_online: 0 } }) {
-  if (!shop) return { level: "UNKNOWN", can_deliver: false, headline: "ยังไม่ได้เลือกร้าน", reasons: [], suggestion: "" };
+// ประเมินความเป็นไปได้ในการจัดส่งครบทุกเงื่อนไข (ร้านรองรับ, สินค้าห้ามส่ง, ระยะทางเทียบความอ่อนไหว, GPS, ไรเดอร์ออนไลน์)
+function evaluateDeliveryFeasibility({
+  shop,
+  items = [],
+  feeCfg,
+  ridersInfo = { total_online: 0, nearby_online: 0 },
+}) {
+  if (!shop) {
+    return {
+      level: "UNKNOWN",
+      can_deliver: false,
+      headline: "ยังไม่ได้เลือกร้านค้า",
+      reasons: [],
+      suggestion: "กรุณาเลือกร้านค้าก่อนนะคะ",
+    };
+  }
+
   const sensitivity = classifyItemsSensitivity(items, shop.shop_type_name, shop.shop_name);
   const distKm = shop.distance_km !== null && shop.distance_km !== undefined ? Number(shop.distance_km) : null;
-  const estMins = Number(shop.estimated_delivery_minutes || 20);
-  const effectiveMaxKm = Math.min(sensitivity.max_km, Number(feeCfg?.food_radius_km || 10));
+  const estMins = Number(shop.estimated_delivery_minutes || 25);
+  const systemMaxRadius =
+    sensitivity.group === "DRY_GENERAL"
+      ? Number(feeCfg?.freight_radius_km || 30)
+      : Number(feeCfg?.food_radius_km || 10);
+  const effectiveMaxKm = Math.min(sensitivity.max_km, systemMaxRadius);
 
+  const reasons = [];
+  let level = "FEASIBLE"; // FEASIBLE | RISKY_WITH_ADVICE | NOT_RECOMMENDED
+  let canDeliver = true;
+  let suggestion = sensitivity.advice;
+
+  // 1) เช็กว่าร้านและสินค้าอนุญาตจัดส่งหรือไม่
   if (!shop.has_delivery) {
     return {
       level: "NOT_RECOMMENDED",
       can_deliver: false,
-      headline: "ร้านนี้ยังไม่มีบริการจัดส่ง",
-      reasons: ["รองรับเฉพาะมารับเองหรือทานที่ร้าน"],
-      suggestion: "แนะนำสั่งมารับเองหรือให้นำทางไปที่ร้านแทนค่ะ",
+      sensitivity_group: sensitivity.group,
+      sensitivity_label: sensitivity.label,
+      distance_km: distKm,
+      estimated_minutes: estMins,
+      nearby_riders: ridersInfo.nearby_online,
+      headline: "ร้านนี้ยังไม่เปิดบริการจัดส่ง",
+      reasons: [`ร้าน${shop.shop_name}รองรับเฉพาะการมารับเองที่ร้านหรือนั่งทานที่ร้านค่ะ`],
+      suggestion: "แนะนำให้สั่งแบบมารับเองที่ร้าน หรือให้ไซรัสนำทางไปที่ร้านแทนนะคะ",
     };
   }
 
-  const reasons = [];
-  let level = "FEASIBLE";
-  if (distKm !== null && distKm > effectiveMaxKm) {
+  const nonDeliverableItems = (items || []).filter((i) => i.allow_delivery === false);
+  if (nonDeliverableItems.length > 0) {
     level = "NOT_RECOMMENDED";
-    reasons.push(`ระยะทาง ${distKm} กิโลเมตร ไกลเกินระยะที่เหมาะสมสำหรับ${sensitivity.label}`);
-  } else if (distKm !== null && distKm > sensitivity.safe_km) {
-    level = "RISKY_WITH_ADVICE";
-    reasons.push(`ระยะทาง ${distKm} กิโลเมตร ใช้เวลาส่งประมาณ ${estMins} นาที`);
-  } else if (distKm !== null) {
-    reasons.push(`ระยะทาง ${distKm} กิโลเมตร ใกล้และเหมาะสมมาก`);
+    canDeliver = false;
+    reasons.push(
+      `สินค้า "${nonDeliverableItems.map((x) => x.item_name).join(", ")}" ไม่รองรับบริการจัดส่ง`
+    );
   }
 
+  // 2) เช็กความเป็นไปได้จากระยะทางเทียบกับความอ่อนไหวของสินค้า
+  if (distKm !== null) {
+    if (distKm > effectiveMaxKm) {
+      level = "NOT_RECOMMENDED";
+      reasons.push(
+        `ระยะทาง ${distKm} กม. ไกลเกินระยะที่เหมาะสมสำหรับ${sensitivity.label} (แนะนำไม่เกิน ${effectiveMaxKm} กม.)`
+      );
+      if (sensitivity.group === "COLD_MELTING") {
+        reasons.push(`ใช้เวลาส่งประมาณ ${estMins} นาที น้ำแข็งจะละลายเกือบหมดและกาแฟหรือเครื่องดื่มจะเสียรสชาติค่ะ`);
+        suggestion = "ไม่แนะนำให้จัดส่งระยะนี้ค่ะ แนะนำให้ไซรัสช่วยหาร้านกาแฟที่ใกล้กว่า หรือเปลี่ยนเป็นแวะรับเองที่ร้านนะคะ";
+      } else {
+        reasons.push(`ค่าจัดส่งจะสูง (ประมาณ ฿${shop.estimated_delivery_fee}) และใช้เวลานาน ~${estMins} นาที`);
+        suggestion = "ระยะทางค่อนข้างไกลและเกินรัศมีปกติ แนะนำให้มารับเองหรือเลือกร้านใกล้เคียงแทนค่ะ";
+      }
+    } else if (distKm > sensitivity.safe_km || (sensitivity.group === "COLD_MELTING" && estMins > 22)) {
+      if (level === "FEASIBLE") level = "RISKY_WITH_ADVICE";
+      reasons.push(
+        `ระยะทาง ${distKm} กม. (ใช้เวลาส่งประมาณ ${estMins} นาที) อยู่ในเกณฑ์ส่งได้แต่เริ่มมีความเสี่ยงสำหรับ${sensitivity.label}`
+      );
+      if (sensitivity.group === "COLD_MELTING") {
+        reasons.push("น้ำแข็งอาจเริ่มละลายระหว่างทาง ทำให้รสชาติจืดลงได้");
+      } else if (sensitivity.group === "HOT_SOUP_CRISPY") {
+        reasons.push("ความร้อนหรือความกรอบของอาหารอาจลดลงเล็กน้อยระหว่างขนส่ง");
+      }
+    } else {
+      reasons.push(`ระยะทาง ${distKm} กม. ใกล้และเหมาะสมมากสำหรับ${sensitivity.label} (ถึงใน ~${estMins} นาที)`);
+    }
+  } else {
+    reasons.push("ยังไม่มีพิกัด GPS ของคุณ จึงประเมินระยะทางแม่นยำไม่ได้ แนะนำให้กดค้นหาตำแหน่งก่อนนะคะ");
+    if (level === "FEASIBLE") level = "RISKY_WITH_ADVICE";
+  }
+
+  // 3) เช็กไรเดอร์ออนไลน์จริงในระบบ
   if (ridersInfo.nearby_online === 0) {
     if (level === "FEASIBLE") level = "RISKY_WITH_ADVICE";
-    reasons.push("ขณะนี้ยังไม่พบไรเดอร์ออนไลน์ใกล้เคียง อาจต้องรอนานกว่าปกติ");
+    reasons.push("ขณะนี้ยังไม่พบไรเดอร์ออนไลน์ในระยะใกล้ (อาจต้องรอรับงานนานกว่าปกติ หรือร้านอาจต้องจัดส่งเอง)");
   } else {
-    reasons.push(`มีไรเดอร์ออนไลน์ในพื้นที่ ${ridersInfo.nearby_online} คน`);
+    reasons.push(`มีไรเดอร์ออนไลน์พร้อมรับงานในพื้นที่ ${ridersInfo.nearby_online} คน`);
   }
+
+  const headlineMap = {
+    FEASIBLE: "จัดส่งได้สะดวก เหมาะสมมากค่ะ",
+    RISKY_WITH_ADVICE: "จัดส่งได้ แต่มีข้อควรระวังเรื่องคุณภาพสินค้าค่ะ",
+    NOT_RECOMMENDED: "ไม่แนะนำให้จัดส่งในระยะนี้ค่ะ",
+  };
 
   return {
     level,
-    can_deliver: true,
+    can_deliver: canDeliver,
     sensitivity_group: sensitivity.group,
+    sensitivity_label: sensitivity.label,
     distance_km: distKm,
     estimated_minutes: estMins,
     nearby_riders: ridersInfo.nearby_online,
-    headline:
-      level === "NOT_RECOMMENDED"
-        ? "ไม่แนะนำให้จัดส่งระยะนี้"
-        : level === "RISKY_WITH_ADVICE"
-        ? "จัดส่งได้แต่มีข้อควรระวัง"
-        : "จัดส่งได้สะดวก",
+    headline: headlineMap[level],
     reasons,
-    suggestion: sensitivity.advice,
+    suggestion,
   };
 }
 
-function buildDeductionSummary({ items = [], shop = null, fulfillmentType = "DELIVERY", tipAmount = 0, feeCfg = { base_fee: 20, per_km_fee: 8, buyer_service_fee: 0 } }) {
-  const subtotal = items.reduce((s, it) => s + Number(it.price || 0) * Math.max(1, Number(it.quantity || 1)), 0);
+// สร้างใบสรุปยอดการหักเงินพร้อมคำอธิบาย "ทำไมต้องหัก" ครบทุกบรรทัด
+function buildDeductionSummary({
+  items = [],
+  shop = null,
+  fulfillmentType = "DELIVERY",
+  tipAmount = 0,
+  feeCfg = { base_fee: 20, per_km_fee: 8, buyer_service_fee: 0 },
+}) {
+  const subtotal = items.reduce(
+    (sum, it) => sum + Number(it.price || 0) * Math.max(1, Number(it.quantity || 1)),
+    0
+  );
   const cleanFulfill = String(fulfillmentType || "PICKUP").toUpperCase();
   const isDelivery = cleanFulfill === "DELIVERY";
   const deliveryFee = isDelivery ? Number(shop?.estimated_delivery_fee ?? feeCfg.base_fee ?? 0) : 0;
@@ -346,21 +468,62 @@ function buildDeductionSummary({ items = [], shop = null, fulfillmentType = "DEL
   const grandTotal = Math.round((subtotal + deliveryFee + serviceFee + tip) * 100) / 100;
 
   const lines = [
-    { key: "SUBTOTAL", label: "ค่าสินค้า", amount: subtotal, why: "พักเงินในระบบกลาง Banrao Escrow จนกว่าจะได้รับสินค้าครบ" },
+    {
+      key: "SUBTOTAL",
+      label: `ค่าอาหาร/สินค้า (${items.reduce((s, i) => s + Number(i.quantity || 1), 0)} รายการ)`,
+      amount: subtotal,
+      why: "ชำระเป็นค่าสินค้า/อาหารให้ร้านค้า (หากจ่ายผ่าน Banrao Wallet ระบบจะคุ้มครองยอดจนกว่าคุณจะได้รับสินค้าครบถ้วนค่ะ)",
+    },
   ];
+
   if (isDelivery) {
-    lines.push({ key: "DELIVERY_FEE", label: "ค่าจัดส่ง", amount: deliveryFee, why: "คำนวณตามระยะทางจริงเพื่อเป็นค่าแรงพี่ไรเดอร์" });
+    const distNote =
+      shop?.distance_km !== null && shop?.distance_km !== undefined
+        ? `คำนวณจากค่าเริ่มต้น ฿${feeCfg.base_fee} + ระยะทาง ${shop.distance_km} กม. (กม.ละ ฿${feeCfg.per_km_fee})`
+        : `อัตราเริ่มต้น ฿${feeCfg.base_fee}`;
+    lines.push({
+      key: "DELIVERY_FEE",
+      label: "ค่าบริการจัดส่ง",
+      amount: deliveryFee,
+      why: `${distNote} เพื่อให้คุ้มค่าน้ำมันและเวลาเดินทางของพี่ไรเดอร์ค่ะ`,
+    });
   }
+
   if (serviceFee > 0) {
-    lines.push({ key: "SERVICE_FEE", label: "ค่าบริการระบบ", amount: serviceFee, why: "ดูแลระบบและคุ้มครองคำสั่งซื้อ" });
+    lines.push({
+      key: "SERVICE_FEE",
+      label: "ค่าบริการดูแลระบบ",
+      amount: serviceFee,
+      why: "ใช้ดูแลระบบแพลตฟอร์มบ้านเราและคุ้มครองความปลอดภัยของคำสั่งซื้อค่ะ",
+    });
   }
+
   if (isDelivery) {
-    lines.push({ key: "TIP", label: "ทิปไรเดอร์", amount: tip, why: "ไม่บังคับ ส่งตรงถึงคนขับเต็มร้อยเปอร์เซ็นต์" });
+    lines.push({
+      key: "TIP",
+      label: "ทิปกำลังใจไรเดอร์",
+      amount: tip,
+      why: tip > 0
+        ? "คุณเลือกให้เพิ่มเป็นกำลังใจพี่ไรเดอร์ ยอดนี้ส่งตรงถึงคนขับ 100% ไม่หักค่าธรรมเนียมค่ะ"
+        : "ไม่บังคับค่ะ (สามารถเพิ่มทิป 10–50 บาท หรือไม่ให้ก็ได้ตามสะดวก)",
+    });
   }
-  return { fulfillment_type: cleanFulfill, subtotal_amount: subtotal, delivery_fee_amount: deliveryFee, buyer_service_fee: serviceFee, tip_amount: tip, grand_total_amount: grandTotal, lines };
+
+  return {
+    fulfillment_type: cleanFulfill,
+    subtotal_amount: subtotal,
+    delivery_fee_amount: deliveryFee,
+    buyer_service_fee: serviceFee,
+    tip_amount: tip,
+    grand_total_amount: grandTotal,
+    lines,
+  };
 }
 
-async function searchShopsWithDetails(pgPool, { keyword = "", categoryHint = "", userLat = null, userLng = null, limit = 6 } = {}) {
+async function searchShopsWithDetails(
+  pgPool,
+  { keyword = "", categoryHint = "", userLat = null, userLng = null, limit = 8 } = {}
+) {
   const { feeCfg, rawShops, itemsByShop, reviewsByShop, galleryByShop } = await loadCachedRawCatalog(pgPool);
   if (rawShops.length === 0) return { shops: [], feeCfg };
 
@@ -368,26 +531,40 @@ async function searchShopsWithDetails(pgPool, { keyword = "", categoryHint = "",
     const distanceKm = calcDistanceKm(userLat, userLng, s.lat, s.lng);
     const items = itemsByShop[s.shop_id] || [];
     const gallery = galleryByShop[s.shop_id] || [];
-    const coverImage = s.cover_image_url || gallery[0] || items.find((i) => i.image_url)?.image_url || s.logo_url || "";
+    const coverImage =
+      s.cover_image_url || gallery[0] || items.find((i) => i.image_url)?.image_url || s.logo_url || "";
+
     const nextQueueNumber = Number(s.active_queue_count || 0) + 1;
-    const prepMinutes = Math.max(feeCfg.sla_prep_minutes, nextQueueNumber * 6);
+    const prepMinutes = Math.max(
+      feeCfg.sla_prep_minutes,
+      nextQueueNumber * Math.max(6, Math.round(feeCfg.sla_prep_minutes * 0.7))
+    );
     const travelMinutes = distanceKm !== null ? Math.max(3, Math.ceil(distanceKm * 2.5)) : null;
-    const estimatedDeliveryMinutes = s.has_delivery && travelMinutes !== null ? prepMinutes + feeCfg.sla_pack_minutes + travelMinutes : prepMinutes + 10;
+    const estimatedDeliveryMinutes =
+      s.has_delivery && travelMinutes !== null
+        ? prepMinutes + feeCfg.sla_pack_minutes + travelMinutes
+        : prepMinutes + 10;
 
     let estimatedDeliveryFee = null;
     if (s.has_delivery) {
-      estimatedDeliveryFee =
-        distanceKm !== null
-          ? Math.round(feeCfg.base_fee + Math.max(0, Math.ceil(distanceKm - 1)) * feeCfg.per_km_fee)
-          : Math.round(feeCfg.base_fee);
+      if (distanceKm !== null) {
+        const extraKm = Math.max(0, Math.ceil(distanceKm - 1));
+        estimatedDeliveryFee = Math.round(feeCfg.base_fee + extraKm * feeCfg.per_km_fee);
+      } else {
+        estimatedDeliveryFee = Math.round(feeCfg.base_fee);
+      }
     }
 
     return {
       shop_id: s.shop_id,
       shop_name: s.shop_name,
       shop_type_name: s.shop_type_name,
+      shop_type_code: s.shop_type_code,
       story: s.story_text || s.description || "ร้านค้าคุณภาพประจำชุมชนบ้านเรา",
+      description: s.description || "",
       cover_image_url: coverImage,
+      logo_url: s.logo_url || "",
+      gallery_urls: gallery,
       address: s.address || "",
       phone: s.phone || "",
       lat: s.lat !== null && s.lat !== undefined ? Number(s.lat) : null,
@@ -404,39 +581,54 @@ async function searchShopsWithDetails(pgPool, { keyword = "", categoryHint = "",
       active_queue_count: s.active_queue_count,
       next_queue_number: nextQueueNumber,
       estimated_wait_minutes: prepMinutes,
+      estimated_travel_minutes: travelMinutes,
       estimated_delivery_minutes: estimatedDeliveryMinutes,
       estimated_delivery_fee: estimatedDeliveryFee,
       delivery_fee_base: feeCfg.base_fee,
+      delivery_fee_per_km: feeCfg.per_km_fee,
       buyer_service_fee: feeCfg.buyer_service_fee,
-      menu_items: items.slice(0, 10),
+      menu_items: items.slice(0, 15),
       menu_count: items.length,
     };
   });
 
-  const cleanKw = `${keyword || ""} ${categoryHint || ""}`
-    .toLowerCase()
-    .replace(/(ค้นหา|หาร้าน|แนะนำ|อยากกิน|อยากซื้อ|ใกล้ฉัน|แถวนี้|เปลี่ยนไปเป็น|ไม่ต้อง|ดูร้าน|ร้าน|หน่อย|ค่ะ|ครับ|นำทาง|พาไป|ไปที่|เปิด)/g, " ")
+  const kw = String(keyword || "").trim().toLowerCase();
+  const cat = String(categoryHint || "").trim().toLowerCase();
+  const cleanKw = `${kw} ${cat}`
+    .replace(/(ค้นหา|หาร้าน|แนะนำ|อยากกิน|อยากซื้อ|ใกล้ฉัน|แถวนี้|เปลี่ยนไปเป็น|ไม่ต้อง|ดูร้าน|ร้าน|หน่อย|ค่ะ|ครับ|นำทาง|พาไป|ไปที่|ทิป|ค่าส่ง|หักเงิน|เปิด)/g, " ")
     .trim();
-
   const searchTerms = cleanKw.split(/\s+/).filter((w) => w.length >= 2);
 
   let matched = enriched;
   if (searchTerms.length > 0) {
     const scored = enriched
       .map((s) => {
-        const hay = [s.shop_name, s.shop_type_name, ...s.menu_items.map((m) => m.item_name)].join(" ").toLowerCase();
+        const hay = [
+          s.shop_name,
+          s.shop_type_name,
+          s.story,
+          s.description,
+          ...s.menu_items.map((m) => `${m.item_name} ${m.quality_grade} ${m.description}`),
+        ]
+          .join(" ")
+          .toLowerCase();
+        // ใช้ทั้งการตรงคำและการเทียบคำพ้องเสียงภาษาไทย
         let score = thaiSimilarityScore(cleanKw, s.shop_name) * 2;
         for (const t of searchTerms) {
           score += thaiSimilarityScore(t, s.shop_name) * 2;
+          if (s.shop_name.toLowerCase().includes(t)) score += 6;
           if (s.shop_type_name.toLowerCase().includes(t)) score += 4;
-          if (hay.includes(t)) score += 3;
+          if (hay.includes(t)) score += 2;
         }
         return { shop: s, score };
       })
       .filter((x) => x.score > 0);
 
     if (scored.length > 0) {
-      scored.sort((a, b) => b.score - a.score || (a.shop.distance_km ?? 9999) - (b.shop.distance_km ?? 9999));
+      scored.sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        return (a.shop.distance_km ?? 9999) - (b.shop.distance_km ?? 9999);
+      });
       matched = scored.map((x) => x.shop);
     } else {
       matched.sort((a, b) => (a.distance_km ?? 9999) - (b.distance_km ?? 9999));
@@ -452,14 +644,21 @@ async function createCyrusVoiceOrder(pgPool, payload) {
   await ensureCommerceVoiceSchema(pgPool);
   const orderRef = `CYR-${Date.now().toString().slice(-6)}-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
   const items = Array.isArray(payload.items) ? payload.items : [];
-  const subtotal = items.reduce((s, it) => s + Number(it.price || 0) * Math.max(1, Number(it.quantity || 1)), 0);
-  const fulfillment = ["PICKUP", "DELIVERY", "DINE_IN"].includes(String(payload.fulfillment_type || "").toUpperCase())
+  const subtotal = items.reduce(
+    (sum, it) => sum + Number(it.price || 0) * Math.max(1, Number(it.quantity || 1)),
+    0
+  );
+  const fulfillment = ["PICKUP", "DELIVERY", "DINE_IN"].includes(
+    String(payload.fulfillment_type || "").toUpperCase()
+  )
     ? String(payload.fulfillment_type).toUpperCase()
     : "PICKUP";
+
   const deliveryFee = fulfillment === "DELIVERY" ? Number(payload.delivery_fee_amount || 0) : 0;
   const serviceFee = Number(payload.buyer_service_fee || 0);
   const tipAmount = fulfillment === "DELIVERY" ? Math.max(0, Number(payload.tip_amount || 0)) : 0;
   const grandTotal = Math.round((subtotal + deliveryFee + serviceFee + tipAmount) * 100) / 100;
+  const queueNo = Number(payload.queue_no_assigned || 1);
 
   const ins = await pgPool.query(
     `INSERT INTO cyrus_voice_orders (
@@ -475,14 +674,28 @@ async function createCyrusVoiceOrder(pgPool, payload) {
       payload.buyer_name || "", fulfillment, JSON.stringify(items), subtotal,
       deliveryFee, serviceFee, tipAmount, grandTotal,
       payload.delivery_feasibility ? JSON.stringify(payload.delivery_feasibility) : null,
-      Number(payload.queue_no_assigned || 1),
+      queueNo,
       payload.party_size ? parseInt(payload.party_size, 10) : null,
       payload.scheduled_time_text || null, payload.receiver_name || payload.buyer_name || null,
       payload.delivery_address || null, payload.delivery_lat ?? null, payload.delivery_lng ?? null,
       payload.payment_method || "PAY_AT_SHOP", payload.note || null,
     ]
   );
-  rawCatalogCache.expiresAt = 0; // ล้าง cache เมื่อมีออเดอร์ใหม่
+
+  // คืนระบบหักโต๊ะว่างอัตโนมัติเมื่อลูกค้าจองโต๊ะทานที่ร้าน (DINE_IN)
+  if (fulfillment === "DINE_IN" && payload.shop_id) {
+    try {
+      await pgPool.query(
+        `UPDATE shops SET available_tables = GREATEST(0, COALESCE(available_tables, 0) - 1)
+         WHERE shop_id = $1 AND COALESCE(available_tables, 0) > 0`,
+        [payload.shop_id]
+      );
+    } catch {}
+  }
+
+  // ล้างแคชเพื่อให้จำนวนคิวและโต๊ะว่างอัปเดตสดทันที
+  rawCatalogCache.expiresAt = 0;
+
   return ins.rows[0];
 }
 
