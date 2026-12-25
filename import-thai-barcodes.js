@@ -2,33 +2,50 @@ require("dotenv").config();
 const https = require("https");
 const { Pool } = require("pg");
 
-// กำหนดจำนวนเป้าหมาย (ปรับเป็น 15000 หรือ 20000 ได้ตามต้องการ — โหลดทีละ 100 รายการ)
+const START_PAGE = Number(process.env.START_PAGE || 1);
 const TARGET_COUNT = Number(process.env.IMPORT_TARGET || 15000);
 const PAGE_SIZE = 100;
+const REQUEST_DELAY_MS = 6500; // 6.5 วินาที/ครั้ง เพื่อให้ไม่เกินลิมิต 10 req/min ของ Open Food Facts
 
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: { rejectUnauthorized: false },
 });
 
-function fetchJson(url) {
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function fetchJsonSafe(url) {
   return new Promise((resolve, reject) => {
     const req = https.get(
       url,
-      { headers: { "User-Agent": "BanraoPOSCatalogImporter/1.0 (contact@banrao.life)" } },
+      {
+        headers: {
+          "User-Agent": "BanraoPOSCatalogImporter/1.0 (https://banrao.life)",
+          Accept: "application/json",
+        },
+      },
       (res) => {
         const chunks = [];
         res.on("data", (c) => chunks.push(c));
         res.on("end", () => {
+          const raw = Buffer.concat(chunks).toString("utf8");
+          if (res.statusCode === 429 || res.statusCode === 503 || res.statusCode === 502) {
+            return reject(new Error(`RATE_LIMIT_${res.statusCode}`));
+          }
+          if (raw.trim().startsWith("<")) {
+            return reject(new Error(`HTML_RESPONSE_${res.statusCode}`));
+          }
           try {
-            resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+            resolve(JSON.parse(raw));
           } catch (e) {
             reject(e);
           }
         });
       }
     );
-    req.setTimeout(30000, () => req.destroy(new Error("Request timeout")));
+    req.setTimeout(35000, () => req.destroy(new Error("Request timeout")));
     req.on("error", reject);
   });
 }
@@ -56,64 +73,78 @@ function parseWeightGrams(qtyStr = "") {
 }
 
 async function run() {
-  console.log(`เริ่มนำเข้าสินค้าบาร์โค้ดไทยเข้า master_barcode_catalog (เป้าหมาย ${TARGET_COUNT.toLocaleString()} รายการ)...`);
-  let totalInserted = 0;
   const maxPages = Math.ceil(TARGET_COUNT / PAGE_SIZE);
+  console.log(
+    `เริ่มนำเข้าสินค้าบาร์โค้ดไทย (เริ่มหน้า ${START_PAGE} ถึง ${maxPages} • หน่วง ${REQUEST_DELAY_MS / 1000} วิ/หน้า)...`
+  );
+  let totalProcessed = 0;
 
-  for (let page = 1; page <= maxPages; page++) {
+  for (let page = START_PAGE; page <= maxPages; page++) {
     const url =
-      `https://th.openfoodfacts.org/api/v2/search?countries_tags_en=thailand` +
+      `https://world.openfoodfacts.org/api/v2/search?countries_tags_en=thailand` +
+      `&sort_by=unique_scans_n` +
       `&fields=code,product_name,product_name_th,brands,categories,quantity,image_front_small_url` +
       `&page_size=${PAGE_SIZE}&page=${page}`;
 
-    try {
-      const json = await fetchJson(url);
-      const products = Array.isArray(json.products) ? json.products : [];
-      if (products.length === 0) {
-        console.log(`จบรายการทั้งหมดที่หน้า ${page}`);
+    let json = null;
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      try {
+        json = await fetchJsonSafe(url);
         break;
+      } catch (err) {
+        const waitSec = attempt * 12;
+        console.warn(`หน้า ${page} ชนลิมิต/ไม่ตอบสนอง (${err.message}) — พัก ${waitSec} วิ แล้วลองใหม่ (ครั้งที่ ${attempt}/4)...`);
+        await sleep(waitSec * 1000);
       }
-
-      const values = [];
-      const placeholders = [];
-      let idx = 1;
-
-      for (const p of products) {
-        const barcode = String(p.code || "").replace(/\D/g, "").trim();
-        const name = String(p.product_name_th || p.product_name || "").trim();
-        if (!barcode || barcode.length < 8 || !name) continue;
-
-        const brand = String(p.brands || "").split(",")[0].trim().slice(0, 140);
-        const category = mapThaiCategory(p.categories || name);
-        const weight = parseWeightGrams(p.quantity);
-        const img = p.image_front_small_url || null;
-        const desc = p.quantity ? `ขนาด/ปริมาณ ${p.quantity}` : null;
-
-        placeholders.push(`($${idx++},$${idx++},$${idx++},$${idx++},$${idx++},$${idx++},$${idx++},'OPENFOODFACTS_TH')`);
-        values.push(barcode.slice(0, 80), name.slice(0, 250), brand || null, category, weight, img, desc);
-      }
-
-      if (placeholders.length > 0) {
-        await pool.query(
-          `INSERT INTO master_barcode_catalog (
-             barcode, product_name, brand, category_name, weight_grams, default_image_url, description, source
-           ) VALUES ${placeholders.join(",")}
-           ON CONFLICT (barcode) DO UPDATE SET
-             product_name = COALESCE(NULLIF(EXCLUDED.product_name, ''), master_barcode_catalog.product_name),
-             brand = COALESCE(EXCLUDED.brand, master_barcode_catalog.brand),
-             default_image_url = COALESCE(EXCLUDED.default_image_url, master_barcode_catalog.default_image_url),
-             updated_at = NOW()`,
-          values
-        );
-        totalInserted += placeholders.length;
-      }
-
-      console.log(`หน้า ${page}/${maxPages} — นำเข้าสะสม ${totalInserted.toLocaleString()} รายการ`);
-      await new Promise((r) => setTimeout(r, 400)); // เว้นจังหวะสุภาพไม่ให้โดนบล็อก
-    } catch (err) {
-      console.error(`ข้ามหน้า ${page} ชั่วคราว:`, err.message);
-      await new Promise((r) => setTimeout(r, 1500));
     }
+
+    if (!json) {
+      console.error(`ข้ามหน้า ${page} หลังลองครบ 4 ครั้ง (ค่อยกลับมารันต่อด้วย START_PAGE=${page} ได้)`);
+      continue;
+    }
+
+    const products = Array.isArray(json.products) ? json.products : [];
+    if (products.length === 0) {
+      console.log(`จบรายการทั้งหมดในฐานข้อมูลไทยที่หน้า ${page}`);
+      break;
+    }
+
+    const values = [];
+    const placeholders = [];
+    let idx = 1;
+
+    for (const p of products) {
+      const barcode = String(p.code || "").replace(/\D/g, "").trim();
+      const name = String(p.product_name_th || p.product_name || "").trim();
+      if (!barcode || barcode.length < 8 || !name) continue;
+
+      const brand = String(p.brands || "").split(",")[0].trim().slice(0, 140);
+      const category = mapThaiCategory(p.categories || name);
+      const weight = parseWeightGrams(p.quantity);
+      const img = p.image_front_small_url || null;
+      const desc = p.quantity ? `ขนาด/ปริมาณ ${p.quantity}` : null;
+
+      placeholders.push(`($${idx++},$${idx++},$${idx++},$${idx++},$${idx++},$${idx++},$${idx++},'OPENFOODFACTS_TH')`);
+      values.push(barcode.slice(0, 80), name.slice(0, 250), brand || null, category, weight, img, desc);
+    }
+
+    if (placeholders.length > 0) {
+      await pool.query(
+        `INSERT INTO master_barcode_catalog (
+           barcode, product_name, brand, category_name, weight_grams, default_image_url, description, source
+         ) VALUES ${placeholders.join(",")}
+         ON CONFLICT (barcode) DO UPDATE SET
+           product_name = COALESCE(NULLIF(EXCLUDED.product_name, ''), master_barcode_catalog.product_name),
+           brand = COALESCE(EXCLUDED.brand, master_barcode_catalog.brand),
+           default_image_url = COALESCE(EXCLUDED.default_image_url, master_barcode_catalog.default_image_url),
+           updated_at = NOW()`,
+        values
+      );
+      totalProcessed += placeholders.length;
+    }
+
+    console.log(`หน้า ${page}/${maxPages} — นำเข้ารอบนี้ ${placeholders.length} รายการ (สะสม ${totalProcessed.toLocaleString()})`);
+    await sleep(REQUEST_DELAY_MS);
   }
 
   const cnt = await pool.query(`SELECT COUNT(*)::int AS total FROM master_barcode_catalog`);
