@@ -18283,6 +18283,10 @@ deliveryWorkflowRoutes.startDeliveryAutomationWorker(pgPool);
 const createPopulationVoiceRoutes = require("./populationVoiceRoutes");
 app.use("/api", createPopulationVoiceRoutes(pgPool));
 
+const createCyrusCoreRoutes = require("./routes/cyrusCoreRoutes");
+app.use("/api", createCyrusCoreRoutes(pgPool));
+
+
 
 app.listen(port, () => {
     console.log(`Server is running on port ${port}`);
