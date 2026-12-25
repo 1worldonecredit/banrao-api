@@ -736,12 +736,17 @@ async function fetchVillageBriefing(pgPool, villageId, accountId = null) {
       );
       const u = userRes.rows[0] || {};
       const posTitle = String(posRes.rows[0]?.position_title || "").trim();
-      const shortName = String(u.nickname || u.first_name || "").trim();
+            const rawShort = String(u.nickname || u.first_name || "").trim();
+      const shortName = rawShort
+        .replace(/^(ผู้ใหญ่บ้าน|ผู้ใหญ่|ผู้ช่วยผู้ใหญ่บ้าน|ผู้ช่วย|กำนัน|อสม\.?|คุณ)\s*/g, "")
+        .trim() || rawShort;
+
       let callName = shortName ? `คุณ${shortName}` : "";
       if (/ผู้ใหญ่บ้าน/.test(posTitle) && !/ผู้ช่วย/.test(posTitle)) callName = `ผู้ใหญ่${shortName}`;
       else if (/ผู้ช่วยผู้ใหญ่บ้าน/.test(posTitle)) callName = `ผู้ช่วย${shortName}`;
       else if (/กำนัน/.test(posTitle)) callName = `กำนัน${shortName}`;
       else if (/อสม/.test(posTitle)) callName = `อสม.${shortName}`;
+
 
       callerInfo = {
         first_name: u.first_name || "",
