@@ -81,7 +81,7 @@ function safeEqualString(a, b) {
 function hashAnswer(salt, canonicalValue) {
   return crypto
     .createHash("sha256")
-    .update(`${salt}:${String(canonicalValue \vert{}\vert{} "").trim()}`) .digest("hex"); }  function hashScryptPin(pin, salt) { return crypto.scryptSync(String(pin), String(salt), 64).toString("hex"); }  function formatCleanCallName(posJoined, rawName) { const cleanName = String(rawName \vert{}\vert{} "") .replace(/^(ผู้ใหญ่บ้าน\vert{}ผู้ใหญ่\vert{}ผู้ช่วยผู้ใหญ่บ้าน\vert{}ผู้ช่วย\vert{}กำนัน\vert{}อสม\.?\vert{}คุณ)\s*/g, "") .trim(); const baseName = cleanName \vert{}\vert{} String(rawName \vert{}\vert{} "").trim(); if (!baseName) return "ผู้ใช้งาน"; if (/ผู้ใหญ่บ้าน/.test(posJoined) && !/ผู้ช่วย/.test(posJoined)) return `ผู้ใหญ่${baseName}`;
+    .update(`${salt}:${String(canonicalValue "").trim()}`) .digest("hex"); }  function hashScryptPin(pin, salt) { return crypto.scryptSync(String(pin), String(salt), 64).toString("hex"); }  function formatCleanCallName(posJoined, rawName) { const cleanName = String(rawName || "") .replace(/^(ผู้ใหญ่บ้าน|ผู้ใหญ่|ผู้ช่วยผู้ใหญ่บ้าน|ผู้ช่วย|กำนัน|อสม\.?|คุณ)\s*/g, "") .trim(); const baseName = cleanName || String(rawName || "").trim(); if (!baseName) return "ผู้ใช้งาน"; if (/ผู้ใหญ่บ้าน/.test(posJoined) && !/ผู้ช่วย/.test(posJoined)) return `ผู้ใหญ่${baseName}`;
   if (/ผู้ช่วยผู้ใหญ่บ้าน/.test(posJoined)) return `ผู้ช่วย${baseName}`; if (/กำนัน/.test(posJoined)) return `กำนัน${baseName}`;
   if (/อสม/.test(posJoined)) return `อสม.${baseName}`; return `คุณ${baseName}`;
 }
