@@ -18700,6 +18700,10 @@ app.use("/api", createPopulationVoiceRoutes(pgPool));
 const createCyrusCoreRoutes = require("./routes/cyrusCoreRoutes");
 app.use("/api", createCyrusCoreRoutes(pgPool));
 
+const createMerchantVoiceStudioRoutes = require("./routes/merchantVoiceStudioRoutes");
+app.use("/api", createMerchantVoiceStudioRoutes(pgPool));
+
+
 
 
 app.listen(port, () => {
