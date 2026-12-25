@@ -804,5 +804,135 @@ draft_state: ${JSON.stringify(draft_state)}
     }
   });
 
+    // 7. บันทึกข้อมูลเสริมของร้านค้า (สตอรี่ร้าน, ปีที่เปิด, จุดเด่น, จำนวนโต๊ะ/โต๊ะว่าง)
+  router.put("/merchant-voice/shop-extended/:shop_id", async (req, res) => {
+    try {
+      await ensureMerchantStudioSchema(pgPool);
+      const { shop_id } = req.params;
+      const {
+        owner_account_id,
+        story_text = "",
+        years_open = null,
+        shop_highlight = "",
+        total_tables = 0,
+        available_tables = 0,
+      } = req.body || {};
+
+      await pgPool.query(
+        `UPDATE shops
+         SET story_text = $1,
+             years_open = $2,
+             shop_highlight = $3,
+             total_tables = $4,
+             available_tables = $5,
+             updated_at = NOW()
+         WHERE shop_id = $6
+           AND ($7::uuid IS NULL OR owner_account_id = $7::uuid)`,
+        [
+          String(story_text || "").trim() || null,
+          years_open !== "" && years_open !== null ? parseInt(years_open, 10) : null,
+          String(shop_highlight || "").trim() || null,
+          Math.max(0, parseInt(total_tables || 0, 10)),
+          Math.max(0, parseInt(available_tables || 0, 10)),
+          shop_id,
+          owner_account_id || null,
+        ]
+      );
+      res.json({ success: true });
+    } catch (err) {
+      console.error("[shop-extended] error:", err);
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  // 8. บันทึกข้อมูลเสริมของสินค้า (บาร์โค้ด, สต็อก, ลิมิต, แต้ม, แพ็ก/เซ็ต, ส่วนลด, สตอรี่, เกรด) + จำบาร์โค้ดเข้าคลังกลาง
+  router.put("/merchant-voice/product-extended", async (req, res) => {
+    try {
+      await ensureMerchantStudioSchema(pgPool);
+      const b = req.body || {};
+      const { shop_id, item_id, item_name } = b;
+      if (!shop_id) return res.status(400).json({ success: false, message: "ต้องระบุ shop_id" });
+
+      let targetItemId = item_id || null;
+      if (!targetItemId && item_name) {
+        const findRes = await pgPool.query(
+          `SELECT item_id FROM shop_menu_items
+           WHERE shop_id = $1 AND TRIM(item_name) = TRIM($2)
+           ORDER BY created_at DESC LIMIT 1`,
+          [shop_id, item_name]
+        );
+        targetItemId = findRes.rows[0]?.item_id || null;
+      }
+      if (!targetItemId) {
+        return res.status(404).json({ success: false, message: "ไม่พบรายการสินค้าที่จะอัปเดต" });
+      }
+
+      const cleanBarcode = String(b.barcode || "").replace(/\s+/g, "").trim() || null;
+      const subCat = String(b.sub_category || "").trim() || null;
+      const unitName = String(b.unit_name || "ชิ้น").trim() || "ชิ้น";
+      const stockQty = Math.max(0, parseInt(b.stock_qty ?? 0, 10) || 0);
+      const minAlert = Math.max(0, parseInt(b.min_stock_alert ?? 5, 10) || 0);
+      const rewardPts = Math.max(0, parseInt(b.reward_points ?? 0, 10) || 0);
+      const packSize = Math.max(1, parseInt(b.pack_size ?? 1, 10) || 1);
+      const packPrice =
+        b.pack_price !== "" && b.pack_price !== null && b.pack_price !== undefined
+          ? Number(b.pack_price)
+          : null;
+      const discVal = Math.max(0, Number(b.discount_value || 0));
+      const discType = String(b.discount_type || "BAHT").toUpperCase() === "PERCENT" ? "PERCENT" : "BAHT";
+      const productStory = String(b.product_story || "").trim() || null;
+      const qualityGrade = String(b.quality_grade || "").trim() || null;
+
+      await pgPool.query(
+        `UPDATE shop_menu_items
+         SET barcode = $1,
+             sub_category = $2,
+             unit_name = $3,
+             stock_qty = $4,
+             min_stock_alert = $5,
+             reward_points = $6,
+             pack_size = $7,
+             pack_price = $8,
+             discount_value = $9,
+             discount_type = $10,
+             product_story = $11,
+             quality_grade = $12,
+             updated_at = NOW()
+         WHERE item_id = $13 AND shop_id = $14`,
+        [
+          cleanBarcode, subCat, unitName, stockQty, minAlert, rewardPts,
+          packSize, packPrice, discVal, discType, productStory, qualityGrade,
+          targetItemId, shop_id,
+        ]
+      );
+
+      // เก็บบาร์โค้ดใหม่เข้าคลังกลางอัตโนมัติ ให้ร้านอื่นในระบบสแกนเจอทันที
+      if (cleanBarcode && item_name) {
+        await pgPool.query(
+          `INSERT INTO master_barcode_catalog (
+             barcode, product_name, category_name, unit_name, suggested_price, default_image_url, source
+           ) VALUES ($1,$2,$3,$4,$5,$6,'BANRAO_MERCHANT')
+           ON CONFLICT (barcode) DO UPDATE SET
+             usage_count = COALESCE(master_barcode_catalog.usage_count, 0) + 1,
+             updated_at = NOW()`,
+          [
+            cleanBarcode,
+            String(item_name).trim().slice(0, 250),
+            subCat || "สินค้าสะดวกซื้อทั่วไป",
+            unitName,
+            b.price ? Number(b.price) : null,
+            b.image_url || null,
+          ]
+        ).catch(() => {});
+      }
+
+      res.json({ success: true, item_id: targetItemId });
+    } catch (err) {
+      console.error("[product-extended] error:", err);
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+
   return router;
 };
