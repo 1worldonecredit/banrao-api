@@ -59,6 +59,30 @@ function sanitizeSpeechKeepEmotionTag(text) {
   return `${tag}${t}`.trim();
 }
 
+function sanitizeCallUser(rawCallUser, ageGroup) {
+  const cleaned = String(rawCallUser || "")
+    .replace(/(คุณ|พี่|น้อง|ลุง|ป้า|อ้าย|เอื้อย|บอง)/g, "")
+    .replace(/(มัน|ก็เลย|เลย|ว่าจะ|ถามว่า|ครับ|ค่ะ|นะคะ)/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (!cleaned || cleaned.length > 12 || cleaned.split(" ").length > 2) {
+    return ageGroup === "child" ? "น้อง" : "คุณ";
+  }
+  return cleaned;
+}
+
+function polishThaiReply(rawSpeech, persona) {
+  let out = sanitizeSpeechKeepEmotionTag(rawSpeech);
+  out = out
+    .replace(
+      /(\[(?:whisper|happy|shout|sad|story|elderly|normal)\]\s*)สวัสดีค่ะคุณ(?:มัน|ก็เลย|เลย|ว่าจะ)[^\s，,。!！?？]*/gi,
+      `$1สวัสดีค่ะ${persona.call_user}`
+    )
+    .replace(/สวัสดีค่ะคุณ\s*(เลย|ก็เลย|มัน|ว่าจะ)\s*/g, `สวัสดีค่ะ${persona.call_user} `);
+  return out.trim();
+}
+
 function hasValidCoords(shop) {
   return (
     shop &&
@@ -71,6 +95,21 @@ function hasValidCoords(shop) {
   );
 }
 
+function isLikelyBystanderNoise(cleanMsg, recentHistory) {
+  const t = String(cleanMsg || "").trim();
+  if (!t) return true;
+  // กรองคำสั้นๆ ที่มักเป็นเสียงคนข้างๆ คุยแทรกและไม่ได้เรียกไซรัส
+  const isWakeOrDirect = /(ไซรัส|cyrus|บ้านเรา|banrao|นำทาง|แผนที่|ร้าน|สั่ง|ยูทูป|youtube|นิทาน|การ์ตูน)/i.test(t);
+  if (!isWakeOrDirect && t.length <= 4 && /^(อืม|เออ|ห๊ะ|ใช่|เหรอ|อ้อ|มั้ง|นะ|เอ่อ|ฮะ|จ้า)$/i.test(t)) {
+    return true;
+  }
+  // ถ้ามีประวัติคุยอยู่แล้ว แต่ประโยคดูเหมือนคุยกับคนอื่นและไม่เกี่ยวบริบท
+  if (recentHistory && !isWakeOrDirect && /^(ไปไหน|กินไร|ถึงยัง|รอแป๊บ|วางก่อน|คุยกับใคร)/i.test(t)) {
+    return true;
+  }
+  return false;
+}
+
 async function handleGuestCyrusChat({
   pgPool,
   callGeminiJSON,
@@ -79,7 +118,24 @@ async function handleGuestCyrusChat({
   messages = [],
   user_gps = null,
   user_persona = {},
+  speaker_lock = null,
 }) {
+  const recentHistory = (Array.isArray(messages) ? messages : [])
+    .slice(-8)
+    .map((m) => `${m.role === "user" ? "ผู้เยี่ยมชม" : "ไซรัส"}: ${m.text}`)
+    .join("\n");
+
+  // 0) กรองเสียงคนข้างๆ แทรก (ถ้าเปิดล็อกผู้พูดไว้)
+  if (speaker_lock?.enabled && isLikelyBystanderNoise(cleanMsg, recentHistory)) {
+    return {
+      success: true,
+      ignored_bystander: true,
+      reply_speech: "",
+      visual_stage: null,
+      voice_lock: { enabled: true, mode: "WAKE_OR_DIRECT" },
+    };
+  }
+
   // 1) ล็อกเฉพาะธุรกรรมการเงิน/ข้อมูลลับชุมชน ตามมาตรฐาน E-commerce
   if (/(โอนเงิน|ยอดเงินในกระเป๋า|ดูข้อมูลลูกบ้าน|ประชากรคนไหน|ยืนยันสั่งซื้อ|จ่ายเงิน)/i.test(cleanMsg)) {
     return {
@@ -103,18 +159,20 @@ async function handleGuestCyrusChat({
   });
   const liveShops = shopResult?.shops || [];
 
+  const rawAgeGroup = user_persona?.age_group || "adult";
+  const rawCallUser = user_persona?.call_user || "คุณ";
+  const cleanCallUser = sanitizeCallUser(rawCallUser, rawAgeGroup);
+
   const persona = {
-    age_group: user_persona?.age_group || "adult",
+    age_group: rawAgeGroup,
     culture: user_persona?.culture || "thai",
     cyrus_self: user_persona?.cyrus_self || "ไซรัส",
-    call_user: user_persona?.call_user || "คุณ",
-    has_preferred_name: Boolean(user_persona?.has_preferred_name),
+    call_user: cleanCallUser,
+    has_preferred_name:
+      Boolean(user_persona?.has_preferred_name) &&
+      cleanCallUser !== "คุณ" &&
+      cleanCallUser !== "น้อง",
   };
-
-  const recentHistory = (Array.isArray(messages) ? messages : [])
-    .slice(-8)
-    .map((m) => `${m.role === "user" ? "ผู้เยี่ยมชม" : "ไซรัส"}: ${m.text}`)
-    .join("\n");
 
   const shopsBrief = liveShops.map((s) => ({
     id: s.shop_id,
@@ -138,7 +196,7 @@ async function handleGuestCyrusChat({
    - ถ้าเป็นผู้ใหญ่/วัยรุ่น: ค่อยๆ แนะนำทีละเรื่อง เช่น ช้อปปิ้งสั่งของด้วยเสียง, โซเชียลมีเดียสร้างรายได้, หรือทีเด็ด **ระบบช่วยดึงคนดูไลฟ์สดตรงกลุ่มที่มีเงินในกระเป๋า** (ถ้าเขาสนใจขายของ/ไลฟ์สด)
    - ถ้ายังไม่รู้จักชื่อ (${persona.has_preferred_name ? "รู้จักแล้ว" : "ยังไม่รู้จัก"}): ชวนถามชื่อเล่นอย่างเป็นกันเอง 1 ครั้งเพื่อจำไว้เรียก
    - ถ้าใช้ภาษาลาว/กัมพูชา ให้ใช้คำเรียกที่อบอุ่น (อ้าย/เอื้อย หรือ บอง)
-4. **บรรยายให้เห็นภาพ:** เพื่อให้แม้แต่ผู้พิการทางสายตาก็ฟังแล้วเห็นภาพและใช้งานได้
+4. **ห้ามใช้คำเรียกเพี้ยนหรือคำเชื่อมประโยคเป็นชื่อคน** และใช้ภาษาไทยที่สละสลวย
 
 ตอบเป็น JSON เท่านั้น:
 {
@@ -160,8 +218,10 @@ ${recentHistory || "(เพิ่งเริ่มคุยกันครั�
     parts: [{ text: userPrompt }],
   });
 
-  const replySpeech = sanitizeSpeechKeepEmotionTag(
-    ai.reply_speech || `[happy] สวัสดีค่ะ ${persona.call_user} อยากให้${persona.cyrus_self}พาดูร้านอร่อยใกล้ตัว หรือเล่าความลับวิธีสร้างรายได้บนบ้านเราดีคะ`
+  const replySpeech = polishThaiReply(
+    ai.reply_speech ||
+      `[happy] สวัสดีค่ะ${persona.call_user} อยากให้${persona.cyrus_self}พาดูร้านอร่อยใกล้ตัว หรือเล่าความลับวิธีสร้างรายได้บนบ้านเราดีคะ`,
+    persona
   );
 
   let visualStage = null;
@@ -192,6 +252,7 @@ ${recentHistory || "(เพิ่งเริ่มคุยกันครั�
     success: true,
     reply_speech: replySpeech,
     visual_stage: visualStage,
+    voice_lock: { enabled: Boolean(speaker_lock?.enabled), mode: "WAKE_OR_DIRECT" },
   };
 }
 
