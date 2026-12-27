@@ -9,6 +9,8 @@ const {
   buildDeductionSummary,
   createCyrusVoiceOrder,
 } = require("./cyrusCommerceTool");
+const { handleGuestCyrusChat } = require("./cyrusGuestSalesEngine");
+
 
 const GEMINI_HOST = "generativelanguage.googleapis.com";
 // ใช้โมเดลที่ตอบเร็วและมีอยู่จริงเป็นลำดับแรก (แก้ปัญหาหน่วงจากการวนชื่อรุ่นผิด)
@@ -733,9 +735,21 @@ function createCyrusCoreRoutes(pgPool) {
         is_navigating = false,
       } = req.body || {};
 
-      if (!isValidUuid(account_id)) {
-        return res.status(400).json({ success: false, reply_speech: "กรุณาเข้าสู่ระบบก่อนคุยกับไซรัสนะคะ" });
-      }
+         if (!isValidUuid(account_id)) {
+     const apiKey = String(process.env.GEMINI_API_KEY || "").trim();
+     if (!apiKey) return res.status(500).json({ success: false, reply_speech: "ระบบยังไม่ได้ตั้งค่าคีย์เอไอค่ะ" });
+     const guestResult = await handleGuestCyrusChat({
+       pgPool,
+       callGeminiJSON,
+       apiKey,
+       cleanMsg: String(user_message || "").trim(),
+       messages,
+       user_gps,
+       user_persona: req.body?.user_persona || {},
+     });
+     return res.json(guestResult);
+   }
+
 
       const cleanMsg = String(user_message || "").trim();
       const hasGps = Boolean(user_gps && Number.isFinite(Number(user_gps.lat)) && Number.isFinite(Number(user_gps.lng)));
