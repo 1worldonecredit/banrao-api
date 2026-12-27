@@ -59,6 +59,18 @@ function sanitizeSpeechKeepEmotionTag(text) {
   return `${tag}${t}`.trim();
 }
 
+function hasValidCoords(shop) {
+  return (
+    shop &&
+    shop.lat !== null &&
+    shop.lat !== undefined &&
+    shop.lng !== null &&
+    shop.lng !== undefined &&
+    Number.isFinite(Number(shop.lat)) &&
+    Number.isFinite(Number(shop.lng))
+  );
+}
+
 async function handleGuestCyrusChat({
   pgPool,
   callGeminiJSON,
@@ -109,6 +121,8 @@ async function handleGuestCyrusChat({
     name: s.shop_name,
     type: s.shop_type_name,
     dist_km: s.distance_km,
+    lat: s.lat ?? null,
+    lng: s.lng ?? null,
     menus: (s.menu_items || []).slice(0, 4).map((m) => `${m.item_name} ${m.price} บาท`),
   }));
 
@@ -129,7 +143,7 @@ async function handleGuestCyrusChat({
 ตอบเป็น JSON เท่านั้น:
 {
   "reply_speech": "[happy] คำพูดภาษาไทยสั้นๆ 1-3 ประโยค + คำถามนำสั้นๆ",
-  "visual_mode": "NONE" | "SHOP_LIST" | "SHOP_DETAIL" | "FEATURE_CARD",
+  "visual_mode": "NONE" | "SHOP_LIST" | "SHOP_DETAIL" | "FEATURE_CARD" | "IN_APP_NAV",
   "feature_card_key": null | "COMMERCE" | "LIVE_BOOST" | "INCOME" | "KIDS",
   "focus_shop_id": null
 }`;
@@ -152,10 +166,22 @@ ${recentHistory || "(เพิ่งเริ่มคุยกันครั�
 
   let visualStage = null;
   const vMode = String(ai.visual_mode || "NONE").toUpperCase();
+  const wantsMap = /(นำทาง|แผนที่|เส้นทาง|พาไป|ไปยังไง|กี่เมตร|กี่กิโล)/i.test(cleanMsg);
 
-  if (vMode === "SHOP_DETAIL" && ai.focus_shop_id) {
-    const found = liveShops.find((s) => s.shop_id === ai.focus_shop_id) || liveShops[0];
-    if (found) visualStage = { mode: "SHOP_DETAIL", shop: found };
+  const focusedShop =
+    liveShops.find((s) => s.shop_id === ai.focus_shop_id) ||
+    liveShops[0] ||
+    null;
+
+  if ((vMode === "IN_APP_NAV" || wantsMap) && focusedShop) {
+    visualStage = {
+      mode: "IN_APP_NAV",
+      shop: hasValidCoords(focusedShop)
+        ? { ...focusedShop, lat: Number(focusedShop.lat), lng: Number(focusedShop.lng) }
+        : focusedShop,
+    };
+  } else if (vMode === "SHOP_DETAIL" && focusedShop) {
+    visualStage = { mode: "SHOP_DETAIL", shop: focusedShop };
   } else if (vMode === "SHOP_LIST" || (/(ร้าน|สินค้า|อาหาร|กิน|ซื้อ|ใกล้ฉัน)/i.test(cleanMsg) && liveShops.length > 0)) {
     visualStage = { mode: "SHOP_LIST", shops: liveShops };
   } else if (vMode === "FEATURE_CARD" && ai.feature_card_key && FEATURE_CARDS[ai.feature_card_key]) {
