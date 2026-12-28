@@ -199,14 +199,27 @@ function httpsJsonRequest(method, path, bodyObj = null, timeoutMs = 25000) {
 }
 
 function extractJsonObject(rawText) {
-  if (!rawText) throw new Error("AI ไม่ได้ส่งข้อความตอบกลับ");
+  if (!rawText) return {};
   let cleaned = String(rawText).trim();
-  cleaned = cleaned.replace(/^```json\s*/i, "").replace(/^```\s*/i, "").replace(/```$/i, "").trim();
+  cleaned = cleaned
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/```$/i, "")
+    .trim();
   const firstBrace = cleaned.indexOf("{");
   const lastBrace = cleaned.lastIndexOf("}");
-  if (firstBrace !== -1 && lastBrace !== -1) cleaned = cleaned.slice(firstBrace, lastBrace + 1);
-  return JSON.parse(cleaned);
+  if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) {
+    return {};
+  }
+  cleaned = cleaned.slice(firstBrace, lastBrace + 1);
+  try {
+    const parsed = JSON.parse(cleaned);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
 }
+
 
 async function callGeminiJSON({ apiKey, systemInstruction, parts }) {
   const cleanKey = String(apiKey || "").trim();
@@ -738,15 +751,17 @@ function createCyrusCoreRoutes(pgPool) {
          if (!isValidUuid(account_id)) {
      const apiKey = String(process.env.GEMINI_API_KEY || "").trim();
      if (!apiKey) return res.status(500).json({ success: false, reply_speech: "ระบบยังไม่ได้ตั้งค่าคีย์เอไอค่ะ" });
-     const guestResult = await handleGuestCyrusChat({
-       pgPool,
-       callGeminiJSON,
-       apiKey,
-       cleanMsg: String(user_message || "").trim(),
-       messages,
-       user_gps,
-       user_persona: req.body?.user_persona || {},
-     });
+          const guestResult = await handleGuestCyrusChat({
+        pgPool,
+        callGeminiJSON,
+        apiKey,
+        cleanMsg: String(user_message || "").trim(),
+        messages,
+        user_gps,
+        user_persona: req.body?.user_persona || {},
+        speaker_lock: req.body?.speaker_lock || null,
+      });
+
      return res.json(guestResult);
    }
 
