@@ -578,6 +578,36 @@ function createCyrusCoreRoutes(pgPool) {
   ensureCyrusSecurityTables(pgPool);
   ensureCommerceVoiceSchema(pgPool);
 
+    // ค้นหารหัสคลิป YouTube (videoId) เพื่อเล่นฝังในแอปบ้านเราโดยตรง ไม่ต้องเด้งออกนอกระบบ
+  router.get("/cyrus/youtube-search", async (req, res) => {
+    try {
+      const q = String(req.query.q || "").trim();
+      if (!q) return res.json({ success: false, videos: [] });
+
+      const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}`;
+      const html = await new Promise((resolve, reject) => {
+        https
+          .get(
+            url,
+            { headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" } },
+            (r) => {
+              let data = "";
+              r.on("data", (chunk) => (data += chunk));
+              r.on("end", () => resolve(data));
+            }
+          )
+          .on("error", reject);
+      });
+
+      const matches = [...html.matchAll(/"videoId":"([A-Za-z0-9_-]{11})"/g)].map((m) => m[1]);
+      const uniqueIds = [...new Set(matches)].slice(0, 6);
+      res.json({ success: true, videoIds: uniqueIds });
+    } catch (err) {
+      res.json({ success: false, videoIds: [], message: err.message });
+    }
+  });
+
+
   router.get("/cyrus/security/health", async (req, res) => {
     try {
       await ensureCyrusSecurityTables(pgPool);
