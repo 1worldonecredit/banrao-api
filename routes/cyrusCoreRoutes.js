@@ -104,7 +104,6 @@ function formatCleanCallName(posJoined, rawName) {
   return "คุณ" + baseName;
 }
 
-// ทำความสะอาดคำพูดให้เป็นภาษาพูดคนไทยลื่นหู โดยเก็บแท็กอารมณ์ไว้ให้ TTS ปรับน้ำเสียง
 function sanitizeThaiSpeech(text) {
   let t = String(text || "").trim();
   if (!t) return "";
@@ -115,6 +114,7 @@ function sanitizeThaiSpeech(text) {
     t = t.slice(m[0].length);
   }
   t = t
+    .replace(/\[(whisper|happy|shout|sad|story|elderly|normal)\]/gi, " ")
     .replace(/\*\*/g, "")
     .replace(/[`*_•]/g, " ")
     .replace(/\/\s*[A-Za-z0-9\s'-]{2,}/g, "")
@@ -133,6 +133,7 @@ function sanitizeThaiSpeech(text) {
     .trim();
   return `${emotionTag}${t}`.trim();
 }
+
 
 
 function replaceThaiSpokenDigits(text) {

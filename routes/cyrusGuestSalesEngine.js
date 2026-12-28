@@ -108,6 +108,7 @@ function sanitizeSpeechKeepEmotionTag(text) {
     t = t.slice(m[0].length);
   }
   t = t
+    .replace(/\[(whisper|happy|shout|sad|story|elderly|normal)\]/gi, " ")
     .replace(/\*\*/g, "")
     .replace(/[`*_•]/g, " ")
     .replace(/฿\s*([0-9,]+(?:\.[0-9]+)?)/g, "$1 บาท")
@@ -120,6 +121,7 @@ function sanitizeSpeechKeepEmotionTag(text) {
     .trim();
   return `${tag}${t}`.trim();
 }
+
 
 function sanitizeCallUser(rawCallUser, ageGroup) {
   const cleaned = String(rawCallUser || "")
