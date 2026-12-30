@@ -986,6 +986,48 @@ app.get('/api/user/stories/:accountId', async (req, res) => {
     }
 });
 
+// =========================================================================
+// 🎬 API ดึงฟีดวิดีโอและโพสต์ชุมชนทั้งหมดสำหรับหน้า /media
+// =========================================================================
+app.get('/api/media/feed', async (req, res) => {
+    const accountId = String(req.query.account_id || '').trim();
+    try {
+        const result = await pgPool.query(`
+            SELECT
+                s.*,
+                COALESCE(
+                    NULLIF(TRIM(CONCAT(p.first_name, ' ', p.last_name)), ''),
+                    NULLIF(TRIM(p.nickname), ''),
+                    'สมาชิกบ้านเรา'
+                ) AS author_name,
+                (
+                    SELECT cpm.image_url
+                    FROM citizen_profiles_media cpm
+                    WHERE cpm.profile_id = a.profile_id AND cpm.is_active = true
+                    LIMIT 1
+                ) AS author_image
+            FROM user_stories s
+            LEFT JOIN user_accounts a ON s.account_id = a.account_id
+            LEFT JOIN user_profiles p ON a.profile_id = p.profile_id
+            WHERE COALESCE(s.is_active, true) = true
+              AND COALESCE(s.is_hidden, false) = false
+              AND s.media_url IS NOT NULL
+              AND (
+                  COALESCE(s.visibility, 'PUBLIC') IN ('PUBLIC', 'VILLAGE', 'TAMBON', 'AMPHURE', 'PROVINCE')
+                  OR ($1 <> '' AND s.account_id::text = $1)
+              )
+            ORDER BY s.created_at DESC NULLS LAST
+            LIMIT 50
+        `, [accountId]);
+
+        res.json({ success: true, data: result.rows });
+    } catch (err) {
+        console.error('Get Media Feed Error:', err);
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+
 
 // =========================================================================
 // 🗑️ 4. API ลบ My Story (Soft Delete: is_active = false)
