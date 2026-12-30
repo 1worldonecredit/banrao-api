@@ -18745,6 +18745,8 @@ app.use("/api", createCyrusCoreRoutes(pgPool));
 const createMerchantVoiceStudioRoutes = require("./routes/merchantVoiceStudioRoutes");
 app.use("/api", createMerchantVoiceStudioRoutes(pgPool));
 
+const createAdminShopCategoryRoutes = require("./routes/adminShopCategoryRoutes");
+app.use(createAdminShopCategoryRoutes(pgPool));
 
 
 
