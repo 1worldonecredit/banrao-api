@@ -83,11 +83,25 @@ module.exports = function createChatRouter(pgPool) {
             return res.status(400).json({ success: false, message: 'ข้อมูลบัญชีไม่ถูกต้อง' });
         }
         try {
-            const existing = await getFriendStatus(my_account_id, target_account_id);
+           
+        const existing = await getFriendStatus(my_account_id, target_account_id);
             if (existing) {
-                if (existing.status === 'ACCEPTED') return res.json({ success: true, status: 'ACCEPTED', message: 'เป็นเพื่อนกันอยู่แล้ว' });
-                if (existing.status === 'PENDING') return res.json({ success: true, status: 'PENDING', message: 'ส่งคำขอเป็นเพื่อนไว้แล้ว รออีกฝ่ายตอบรับ' });
+                if (existing.status === 'ACCEPTED') {
+                    return res.json({ success: true, status: 'ACCEPTED', message: 'เป็นเพื่อนกันอยู่แล้ว' });
+                }
+                if (existing.status === 'PENDING') {
+                    // ถ้าอีกฝ่ายเป็นคนส่งคำขอมาหาเราอยู่แล้ว -> ยอมรับเป็นเพื่อนกันทันที
+                    if (String(existing.addressee_id) === String(my_account_id)) {
+                        await pgPool.query(
+                            `UPDATE chat_friends SET status = 'ACCEPTED', updated_at = NOW() WHERE friendship_id = $1`,
+                            [existing.friendship_id]
+                        );
+                        return res.json({ success: true, status: 'ACCEPTED', message: 'ยอมรับเป็นเพื่อนเรียบร้อยแล้ว' });
+                    }
+                    return res.json({ success: true, status: 'PENDING', message: 'ส่งคำขอเป็นเพื่อนไว้แล้ว รออีกฝ่ายตอบรับ' });
+                }
             }
+
             await pgPool.query(
                 `INSERT INTO chat_friends (requester_id, addressee_id, status)
                  VALUES ($1, $2, 'PENDING')
@@ -99,9 +113,8 @@ module.exports = function createChatRouter(pgPool) {
             res.status(500).json({ success: false, message: err.message });
         }
     });
-
     router.post('/friends/respond', async (req, res) => {
-        const { my_account_id, requester_id, action } = req.body; // action: 'ACCEPT' | 'REJECT'
+        const { my_account_id, requester_id, action } = req.body; // action: 'ACCEPT' | 'REJECT' | 'BLOCK'
         try {
             if (action === 'ACCEPT') {
                 await pgPool.query(
@@ -110,6 +123,14 @@ module.exports = function createChatRouter(pgPool) {
                     [String(requester_id), String(my_account_id)]
                 );
                 return res.json({ success: true, status: 'ACCEPTED', message: 'ยอมรับเป็นเพื่อนแล้ว' });
+            }
+            if (action === 'BLOCK') {
+                await pgPool.query(
+                    `UPDATE chat_friends SET status = 'BLOCKED', updated_at = NOW()
+                     WHERE requester_id = $1 AND addressee_id = $2`,
+                    [String(requester_id), String(my_account_id)]
+                );
+                return res.json({ success: true, status: 'BLOCKED', message: 'บล็อกผู้ใช้งานนี้เรียบร้อยแล้ว' });
             }
             await pgPool.query(
                 `DELETE FROM chat_friends WHERE requester_id = $1 AND addressee_id = $2`,
@@ -120,6 +141,7 @@ module.exports = function createChatRouter(pgPool) {
             res.status(500).json({ success: false, message: err.message });
         }
     });
+
 
     router.get('/friends/pending', async (req, res) => {
         const { account_id } = req.query;
@@ -365,11 +387,31 @@ module.exports = function createChatRouter(pgPool) {
                 [roomId, String(account_id || '')]
             );
 
+                       // เช็กสถานะเพื่อนสำหรับห้อง DIRECT เพื่อให้หน้าแชทโชว์แถบ "คำขอเป็นเพื่อนใหม่" ได้ทันที
+            let friend_status = 'ACCEPTED';
+            let friend_requester_id = null;
+            const roomInfo = await pgPool.query(`SELECT room_type FROM chat_rooms WHERE room_id = $1`, [roomId]);
+            if (roomInfo.rows[0]?.room_type === 'DIRECT' && account_id) {
+                const peerRes = await pgPool.query(
+                    `SELECT account_id FROM chat_room_members WHERE room_id = $1 AND account_id <> $2 LIMIT 1`,
+                    [roomId, String(account_id)]
+                );
+                const peerId = peerRes.rows[0]?.account_id;
+                if (peerId) {
+                    const fr = await getFriendStatus(account_id, peerId);
+                    friend_status = fr ? fr.status : 'NONE';
+                    friend_requester_id = fr ? String(fr.requester_id) : null;
+                }
+            }
+
             res.json({
                 success: true,
                 data: rows,
-                max_other_read_at: readRes.rows[0]?.max_other_read_at || null
+                max_other_read_at: readRes.rows[0]?.max_other_read_at || null,
+                friend_status,
+                friend_requester_id
             });
+
         } catch (err) {
             res.status(500).json({ success: false, message: err.message });
         }
