@@ -105,7 +105,8 @@ async function handlePasswordLoginDeviceCheck({ pgPool, req, accountId }) {
   };
 }
 
-function createDeviceAuthRouter(pgPool, { requireAuth, getUserByAccountId }) {
+function createDeviceAuthRouter(pgPool, { requireAuth, getUserByAccountId, signSessionJwt }) {
+
   const router = express.Router();
 
   // ================= A) ฝั่งเครื่องรอง (PC / คอมฯ): สร้าง QR รอให้มือถือสแกน =================
@@ -170,7 +171,16 @@ function createDeviceAuthRouter(pgPool, { requireAuth, getUserByAccountId }) {
         const { account_id, issued_session_token } = consumed.rows[0];
         pgPool.query(`UPDATE login_qr_challenges SET issued_session_token = NULL WHERE challenge_id = $1`, [String(challenge_id)]).catch(() => {});
         const user = getUserByAccountId ? await getUserByAccountId(account_id) : { account_id };
-        return res.json({ success: true, status: 'APPROVED', token: issued_session_token, user });
+                const jwtToken = signSessionJwt ? signSessionJwt(user, issued_session_token) : issued_session_token;
+        return res.json({
+          success: true,
+          status: 'APPROVED',
+          token: jwtToken,
+          session_token: issued_session_token,
+          user,
+          userData: user
+        });
+
       }
 
       res.json({ success: true, status: row.status });
@@ -209,7 +219,16 @@ function createDeviceAuthRouter(pgPool, { requireAuth, getUserByAccountId }) {
         const { account_id, issued_session_token } = consumed.rows[0];
         pgPool.query(`UPDATE security_login_alerts SET issued_session_token = NULL WHERE alert_id = $1`, [String(alert_id)]).catch(() => {});
         const user = getUserByAccountId ? await getUserByAccountId(account_id) : { account_id };
-        return res.json({ success: true, status: 'APPROVED', token: issued_session_token, user });
+               const jwtToken = signSessionJwt ? signSessionJwt(user, issued_session_token) : issued_session_token;
+        return res.json({
+          success: true,
+          status: 'APPROVED',
+          token: jwtToken,
+          session_token: issued_session_token,
+          user,
+          userData: user
+        });
+
       }
 
       res.json({ success: true, status: row.status });
@@ -420,6 +439,22 @@ function createDeviceAuthRouter(pgPool, { requireAuth, getUserByAccountId }) {
       res.status(500).json({ success: false, message: err.message });
     }
   });
+
+    // ออกจากระบบเฉพาะเครื่องนี้ (ไม่ลบแถวทิ้ง เก็บประวัติไว้ตรวจย้อนหลัง)
+  router.post('/logout', requireAuth, async (req, res) => {
+    try {
+      await pgPool.query(
+        `UPDATE user_sessions
+         SET revoked_at = NOW(), revoke_reason = 'USER_LOGOUT'
+         WHERE session_token = $1 AND revoked_at IS NULL`,
+        [req.session.session_token]
+      );
+      res.json({ success: true, message: 'ออกจากระบบเรียบร้อยแล้ว' });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
 
   return router;
 }

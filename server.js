@@ -19,6 +19,8 @@ const saltRounds = 10;
 // ---------------------------------------------
 // ตั้งค่า Secret Key สำหรับสร้าง Token (ในระบบจริงควรเก็บไว้ในไฟล์ .env)
 const JWT_SECRET = process.env.JWT_SECRET || 'mySuperSecretKeyForBookingApp2026';
+const { createDeviceAuthRouter, handlePasswordLoginDeviceCheck } = require('./routes/deviceAuthRoutes');
+const { createDeviceSessionAuth } = require('./middleware/requireAuthenticatedSession');
 
 // ==========================================
 // 1. ตั้งค่า CORS (ตั้งค่าไว้ที่เดียวให้จบ ครอบคลุมทุกโดเมน)
@@ -42,7 +44,7 @@ app.use(cors({
         return callback(null, true);
     },
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'x-account-id'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'x-account-id', 'x-session-token'],
     credentials: true
 }));
 
@@ -2293,10 +2295,8 @@ function requireVillageGuard(permissionKey, actionName) {
         }
     };
 }
-
-
 // ==========================================
-// 🌟 API เข้าสู่ระบบ (Login) - ตรวจ 6 มิติ + กั้นเขต 80,000 หมู่บ้าน + เชื่อมสิทธิ์ที่อนุมัติแล้ว
+// 🌟 API เข้าสู่ระบบ (Login) - ตรวจ 6 มิติ + กั้นเขต 80,000 หมู่บ้าน + ล็อกอิน 1 เครื่องหลัก/QR
 // ==========================================
 app.post('/api/login', async (req, res) => {
     const usernameInput = req.body.username || req.body.phone_number;
@@ -2406,7 +2406,33 @@ app.post('/api/login', async (req, res) => {
             return res.status(403).json({ success: false, message: secCheck.reason });
         }
 
-        // 5. ดึงสิทธิ์อาชีพเดิม (คงไว้เพื่อรองรับหน้าเดิม)
+        // 5. เช็กกติกาล็อกอิน 1 เครื่องหลัก (คอมฯ บังคับ QR / มือถือเครื่องที่ 2 รอเครื่องหลักยืนยัน)
+        const deviceCheck = await handlePasswordLoginDeviceCheck({
+            pgPool,
+            req,
+            accountId: user.account_id
+        });
+
+        if (deviceCheck.action !== 'LOGIN_OK') {
+            await writeAccessAuditLog(client, {
+                account_id: sec.account_id,
+                full_name: sec.full_name,
+                user_village_id: sec.village_id,
+                target_village_id: sec.village_id,
+                user_role: sec.role,
+                positions_text: (sec.positions || []).map((p) => `${p.display_position_name} [${p.role_template_code}]`).join(', '),
+                referrer_info: sec.referrer ? `${sec.referrer.full_name} (${sec.referrer.phone})` : 'ไม่มีผู้แนะนำ',
+                account_status: sec.account_status,
+                action_name: 'LOGIN',
+                request_path: '/api/login',
+                access_result: 'DENIED',
+                deny_reason: deviceCheck.body?.code || deviceCheck.action,
+                ip_address: ip
+            });
+            return res.status(deviceCheck.httpStatus).json(deviceCheck.body);
+        }
+
+        // 6. ดึงสิทธิ์อาชีพเดิม (คงไว้เพื่อรองรับหน้าเดิม)
         let occupationPermissions = [];
         if (user.occupation_id) {
             const permQuery = await client.query(`
@@ -2418,9 +2444,9 @@ app.post('/api/login', async (req, res) => {
             occupationPermissions = permQuery.rows.map((r) => r.permission_code);
         }
 
-        const primaryPos = sec.positions[0] || null;
+        const primaryPos = (sec.positions || [])[0] || null;
 
-        // 6. สร้าง JWT Token ที่ฝังบริบทหมู่บ้าน + แม่แบบสิทธิ์ที่อนุมัติแล้ว
+        // 7. สร้าง JWT Token แบบไม่หมดอายุเอง (ยกเลิกได้เฉพาะตอน Logout หรือถูกเตะออกผ่านตาราง user_sessions)
         const token = jwt.sign(
             {
                 account_id: user.account_id,
@@ -2430,10 +2456,10 @@ app.post('/api/login', async (req, res) => {
                 village_id: sec.village_id,
                 tier_code: sec.tier_code,
                 role_templates: sec.role_templates,
-                position_id: primaryPos?.position_id || null
+                position_id: primaryPos?.position_id || null,
+                sid: deviceCheck.token
             },
-            BANRAO_JWT_SECRET,
-            { expiresIn: '5d' }
+            BANRAO_JWT_SECRET
         );
 
         // บันทึกประวัติ Login สำเร็จ
@@ -2472,8 +2498,6 @@ app.post('/api/login', async (req, res) => {
             permissions: occupationPermissions,
             role: sec.role,
             tier_code: sec.tier_code,
-
-            // หมู่บ้านและสถิติ
             village_id: sec.village_id,
             village_no: user.village_no,
             villageName: user.village_name,
@@ -2482,7 +2506,6 @@ app.post('/api/login', async (req, res) => {
             tambonName: user.tambon_name_th,
             amphureName: user.amphure_name_th,
             provinceName: user.province_name_th,
-
             gender: genderTh,
             birthDayName: dayNameTh,
             age_years: isDummyDate ? '-' : (user.age_years || 0),
@@ -2494,11 +2517,8 @@ app.post('/api/login', async (req, res) => {
             target_population_count: user.target_population_count || 0,
             actual_household_count: user.actual_household_count || 0,
             actual_population_count: user.actual_population_count || 0,
-
             userImage: sec.user_image,
             headmanImage: user.headman_account_id ? (user.headman_image || '/profile-img.jpg') : '/profile-img.jpg',
-
-            // ข้อมูลตำแหน่งและสิทธิ์ 6 มิติ (เฉพาะที่อนุมัติแล้วเท่านั้น)
             app_code: appCode,
             isSuperAdmin: sec.is_super_admin,
             is_super_admin: sec.is_super_admin,
@@ -2515,6 +2535,9 @@ app.post('/api/login', async (req, res) => {
             success: true,
             message: 'เข้าสู่ระบบสำเร็จ',
             token,
+            session_token: deviceCheck.token,
+            device_type: deviceCheck.device_type,
+            is_primary: deviceCheck.is_primary,
             user: responseData,
             userData: responseData
         });
@@ -2525,6 +2548,7 @@ app.post('/api/login', async (req, res) => {
         client.release();
     }
 });
+
 
 // ตัวช่วยแปลง selected_roles ให้เป็น Array เสมอ (รองรับทั้ง JSONB และ TEXT)
 function parseSelectedRoles(raw) {
@@ -18748,6 +18772,146 @@ app.use("/api", createMerchantVoiceStudioRoutes(pgPool));
 const createAdminShopCategoryRoutes = require("./routes/adminShopCategoryRoutes");
 app.use(createAdminShopCategoryRoutes(pgPool));
 
+// ==========================================
+// ระบบล็อกอิน 1 เครื่องหลัก (มือถือ) + QR เครื่องรอง + แจ้งเตือนความปลอดภัย
+// ==========================================
+const buildBanraoUserPayload = async (accountId, appCode = 'BANRAO_WEB') => {
+    const client = await pgPool.connect();
+    try {
+        await syncExpiredPositions(client);
+        const userQuery = await client.query(`
+            SELECT
+                a.account_id, a.username_phone, a.occupation_id,
+                a.is_active, a.household_member_count, a.role,
+                COALESCE(a.tier_code, 'CITIZEN_FREE') AS tier_code,
+                p.first_name, p.last_name, p.nickname, p.dob, p.gender, p.house_no,
+                o.occupation_name,
+                (
+                    SELECT hcpm.image_url FROM citizen_profiles_media hcpm
+                    WHERE hcpm.profile_id = ha.profile_id AND hcpm.is_active = true
+                    LIMIT 1
+                ) AS headman_image,
+                v.village_id, v.village_no, v.village_name, v.headman_lat, v.headman_lng,
+                v.headman_account_id,
+                v.household_count AS target_household_count,
+                v.population_count AS target_population_count,
+                (SELECT COUNT(*) FROM households h WHERE h.village_id = v.village_id) AS actual_household_count,
+                (SELECT COUNT(*) FROM household_members hm JOIN households hs ON hm.household_id = hs.household_id WHERE hs.village_id = v.village_id) AS actual_population_count,
+                hp.first_name AS headman_first_name,
+                hp.last_name AS headman_last_name,
+                t.tambon_name_th, am.amphure_name_th, pr.province_name_th,
+                EXTRACT(YEAR FROM age(CURRENT_DATE, p.dob)) AS age_years,
+                EXTRACT(MONTH FROM age(CURRENT_DATE, p.dob)) AS age_months,
+                EXTRACT(DAY FROM age(CURRENT_DATE, p.dob)) AS age_days
+            FROM user_accounts a
+            LEFT JOIN user_profiles p ON a.profile_id = p.profile_id
+            LEFT JOIN sys_occupations o ON a.occupation_id = o.occupation_id
+            LEFT JOIN villages v ON a.village_id = v.village_id
+            LEFT JOIN user_accounts ha ON v.headman_account_id = ha.account_id
+            LEFT JOIN user_profiles hp ON ha.profile_id = hp.profile_id
+            LEFT JOIN sys_tambons t ON v.tambon_id = t.tambon_id
+            LEFT JOIN sys_amphures am ON t.amphure_id = am.amphure_id
+            LEFT JOIN sys_provinces pr ON am.province_id = pr.province_id
+            WHERE a.account_id = $1::uuid
+            LIMIT 1
+        `, [accountId]);
+
+        if (userQuery.rows.length === 0) return { account_id: accountId };
+        const user = userQuery.rows[0];
+        const secCheck = await resolveUserSecurityContext(client, user.account_id);
+        const sec = secCheck.context || {};
+
+        let occupationPermissions = [];
+        if (user.occupation_id) {
+            const permQuery = await client.query(`
+                SELECT sp.permission_code
+                FROM occupation_permissions op
+                JOIN sys_permissions sp ON op.permission_id = sp.permission_id
+                WHERE op.occupation_id = $1
+            `, [user.occupation_id]).catch(() => ({ rows: [] }));
+            occupationPermissions = permQuery.rows.map((r) => r.permission_code);
+        }
+
+        const primaryPos = (sec.positions || [])[0] || null;
+        const daysTh = ['อาทิตย์', 'จันทร์', 'อังคาร', 'พุธ', 'พฤหัสบดี', 'ศุกร์', 'เสาร์'];
+        const birthDate = user.dob ? new Date(user.dob) : null;
+        const isDummyDate = birthDate && birthDate.getFullYear() === 1900;
+        const dayNameTh = (birthDate && !isDummyDate) ? daysTh[birthDate.getDay()] : '-';
+        const genderTh = user.gender === 'MALE' ? 'ชาย' : (user.gender === 'FEMALE' ? 'หญิง' : '-');
+
+        return {
+            id: user.account_id,
+            account_id: user.account_id,
+            username: user.username_phone,
+            username_phone: user.username_phone,
+            firstName: user.first_name,
+            lastName: user.last_name,
+            full_name: sec.full_name,
+            nickname: user.nickname,
+            occupation: user.occupation_name,
+            permissions: occupationPermissions,
+            role: sec.role,
+            tier_code: sec.tier_code,
+            village_id: sec.village_id,
+            village_no: user.village_no,
+            villageName: user.village_name,
+            village_full_address: sec.village_full_address,
+            headmanName: user.headman_first_name ? `${user.headman_first_name} ${user.headman_last_name}` : null,
+            tambonName: user.tambon_name_th,
+            amphureName: user.amphure_name_th,
+            provinceName: user.province_name_th,
+            gender: genderTh,
+            birthDayName: dayNameTh,
+            age_years: isDummyDate ? '-' : (user.age_years || 0),
+            age_months: isDummyDate ? '-' : (user.age_months || 0),
+            age_days: isDummyDate ? '-' : (user.age_days || 0),
+            house_no: sec.house_no || '-',
+            household_member_count: user.household_member_count || 0,
+            target_household_count: user.target_household_count || 0,
+            target_population_count: user.target_population_count || 0,
+            actual_household_count: user.actual_household_count || 0,
+            actual_population_count: user.actual_population_count || 0,
+            userImage: sec.user_image,
+            headmanImage: user.headman_account_id ? (user.headman_image || '/profile-img.jpg') : '/profile-img.jpg',
+            app_code: appCode,
+            isSuperAdmin: sec.is_super_admin,
+            is_super_admin: sec.is_super_admin,
+            is_headman: sec.is_headman,
+            position_id: primaryPos?.position_id || null,
+            position_name: sec.display_position_name,
+            role_templates: sec.role_templates,
+            positions: sec.positions,
+            referrer: sec.referrer,
+            security_permissions: sec.permissions
+        };
+    } catch (err) {
+        console.error('buildBanraoUserPayload error:', err.message);
+        return { account_id: accountId };
+    } finally {
+        client.release();
+    }
+};
+
+const signBanraoSessionJwt = (user, sessionToken) => jwt.sign(
+    {
+        account_id: user.account_id,
+        app_code: user.app_code || 'BANRAO_WEB',
+        is_super_admin: user.is_super_admin || false,
+        is_headman: user.is_headman || false,
+        village_id: user.village_id || null,
+        tier_code: user.tier_code || 'CITIZEN_FREE',
+        role_templates: user.role_templates || [],
+        position_id: user.position_id || null,
+        sid: sessionToken
+    },
+    BANRAO_JWT_SECRET
+);
+
+app.use('/api/device-auth', createDeviceAuthRouter(pgPool, {
+    requireAuth: createDeviceSessionAuth(pgPool, BANRAO_JWT_SECRET),
+    getUserByAccountId: (accountId) => buildBanraoUserPayload(accountId, 'BANRAO_WEB'),
+    signSessionJwt: signBanraoSessionJwt
+}));
 
 
 app.listen(port, () => {
