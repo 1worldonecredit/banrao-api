@@ -587,5 +587,34 @@ module.exports = function createChatRouter(pgPool) {
         }
     });
 
+        // ================= ระบบสัญญาณโทรเสียง / Video Call (WebRTC Signaling) =================
+    const callSignals = new Map(); // key: account_id -> array of signals
+
+    router.post('/call/signal', (req, res) => {
+        const { to_account_id, from_account_id, from_name, room_id, call_type, type, payload } = req.body;
+        if (!to_account_id || !type) return res.status(400).json({ success: false });
+        const key = String(to_account_id);
+        if (!callSignals.has(key)) callSignals.set(key, []);
+        callSignals.get(key).push({
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            from_account_id: String(from_account_id || ''),
+            from_name: from_name || 'ผู้ใช้งาน',
+            room_id,
+            call_type: call_type || 'VOICE', // VOICE | VIDEO
+            type, // OFFER | ANSWER | ICE | HANGUP | REJECT
+            payload: payload || null,
+            created_at: Date.now()
+        });
+        res.json({ success: true });
+    });
+
+    router.get('/call/signal', (req, res) => {
+        const key = String(req.query.account_id || '');
+        const list = callSignals.get(key) || [];
+        callSignals.set(key, []); // ดึงแล้วล้างคิวทันที
+        res.json({ success: true, signals: list });
+    });
+
+
     return router;
 };
